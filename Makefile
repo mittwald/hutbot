@@ -37,7 +37,10 @@ install: ## Install runtime and development dependencies
 
 # The image and CI install from the two locks with --require-hashes; edit requirements*.in and
 # re-run this to change what they pin. Compiled for every platform, so a local install works too.
-UV_COMPILE = uv pip compile --universal --python-version 3.12 --generate-hashes
+# The Python version matches the image, CI and .python-version: Dependabot re-locks for the
+# version in .python-version, and a lower floor here makes its locks drop backport packages
+# (typing-extensions) that `make lock` keeps.
+UV_COMPILE = uv pip compile --universal --python-version 3.15 --generate-hashes
 
 lock: ## Re-pin requirements.txt and requirements-dev.txt (with hashes) from the .in files; needs uv
 	$(UV_COMPILE) requirements.in -o requirements.txt
