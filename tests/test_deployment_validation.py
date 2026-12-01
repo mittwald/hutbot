@@ -502,7 +502,7 @@ def test_the_image_runs_unprivileged_without_network_tooling():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
     assert "\nUSER 10001:10001\n" in dockerfile
-    assert "python:3.12-slim@sha256:" in dockerfile
+    assert "python:3.15-slim@sha256:" in dockerfile
     for tool in ("curl", "wget", "iputils-ping", "traceroute"):
         assert tool not in dockerfile.split("RUN apt-get", 1)[1].split("\n\n", 1)[0]
 
