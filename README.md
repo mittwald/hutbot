@@ -689,6 +689,13 @@ A few things are worth knowing:
   whatever you have already typed, and the reference stays unfolded while you work.
 - **The Home tab is a snapshot.** It refreshes on your own changes; use **Refresh** after
   someone else's, or after a slash command.
+- **The same people as for commands.** Only [full members of the
+  workspace](#hutbot-slack-bot) may use it — a guest or a member of another organization gets a short
+  refusal on the Home tab instead of the channel list, and every action and save is checked
+  again. `HUTBOT_ALLOW_GUEST_COMMANDS` lets guests in here as well.
+- **A channel to post into is one you are in.** A rule that posts into another channel can only
+  point at a channel you are a member of (or its own channel), so that target is a channel
+  picker with no `{{variable}}` option.
 - **The channel list is the channels a rule can live in** that you also belong to. A channel
   with no rules yet is listed, so the first one can be created there; DMs and group DMs are
   not, and neither is a channel Hutbot has been removed from — its rules are kept and

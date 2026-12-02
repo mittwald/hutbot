@@ -62,13 +62,13 @@ def test_meta_round_trips_and_stays_small():
     assert len(raw) < 200
     assert fields.decode_meta(raw) == {
         "channel_id": "C12345", "config_name": "nightly", "section": "conditions", "row": 3,
-        "variables_expanded": False}
+        "variables_expanded": False, "fingerprint": "", "revision": 0}
 
 
 def test_meta_omits_what_it_was_not_given():
     assert fields.decode_meta(fields.encode_meta("C12345")) == {
         "channel_id": "C12345", "config_name": "", "section": "", "row": None,
-        "variables_expanded": False}
+        "variables_expanded": False, "fingerprint": "", "revision": 0}
 
 
 def test_the_unfolded_reference_is_remembered_in_the_views_own_metadata():
@@ -87,7 +87,7 @@ def test_decode_meta_of_garbage_reads_as_blank_rather_than_missing_keys():
     # Handlers read the keys unconditionally; a blank channel id then fails the membership
     # check the same way any unknown channel does.
     blank = {"channel_id": "", "config_name": "", "section": "", "row": None,
-             "variables_expanded": False}
+             "variables_expanded": False, "fingerprint": "", "revision": 0}
     assert fields.decode_meta("not json") == blank
     assert fields.decode_meta("[1, 2]") == blank
     assert fields.decode_meta("") == blank
@@ -324,3 +324,36 @@ def test_the_name_error_ui_apply_config_returns_has_a_label():
 
 def test_no_errors_maps_to_nothing():
     assert fields.map_errors({}, [block_id("action")], block_id("action")) == {}
+
+
+def test_a_pattern_and_a_condition_value_keep_their_spaces():
+    # ` foo ` matches less than `foo`; trimming it on an unrelated save would widen the rule.
+    values = {fields.block_id("pattern"): {"a": {"type": "plain_text_input", "value": " foo "}}}
+    assert fields.read_section_values(values, "filters")["pattern"] == " foo "
+    row = {fields.block_id("value"): {"a": {"type": "plain_text_input", "value": " x "}},
+           fields.block_id("variable"): {"a": {"type": "static_select",
+                                               "selected_option": {"value": " message "}}}}
+    read = fields.read_condition_row(row)
+    assert read["value"] == " x "
+    assert read["variable"] == "message"
+
+
+def test_only_an_empty_pattern_field_is_no_pattern():
+    spaces = {fields.block_id("pattern"): {"a": {"type": "plain_text_input", "value": " "}}}
+    assert fields.read_section_values(spaces, "filters")["pattern"] == " "
+    empty = {fields.block_id("pattern"): {"a": {"type": "plain_text_input", "value": None}}}
+    assert fields.read_section_values(empty, "filters")["pattern"] is None
+
+
+def test_the_none_sentinel_is_read_from_selects_only():
+    typed = {fields.block_id("value"): {"a": {"type": "plain_text_input",
+                                              "value": fields.NO_OPTION_VALUE}}}
+    assert fields.read_button_row(typed)["value"] == fields.NO_OPTION_VALUE
+    picked = {fields.block_id("calendar_builtin"): {"a": {"type": "static_select",
+              "selected_option": {"value": fields.NO_OPTION_VALUE}}}}
+    assert fields.read_section_values(picked, "calendar")["calendar_builtin"] == ""
+
+
+def test_date_and_time_formats_keep_their_spaces():
+    values = {fields.block_id("date_format"): {"a": {"type": "plain_text_input", "value": " %d.%m. "}}}
+    assert fields.read_section_values(values, "formatting")["date_format"] == " %d.%m. "

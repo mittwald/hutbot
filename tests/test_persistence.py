@@ -176,10 +176,10 @@ async def test_migration_warns_when_a_config_names_a_builtin_calendar_and_a_url(
 
 
 @pytest.mark.asyncio
-async def test_saving_skips_a_conversation_with_no_rules():
+async def test_saving_skips_a_direct_message_with_no_rules_but_keeps_an_empty_channel():
     """`slackcache.get_channel_by_id` adds an empty entry for any conversation the bot sees a
-    message in — every DM and group DM among them. Persisting those grew the file by a key per
-    conversation forever, and put DMs in both UIs' channel pickers."""
+    message in. A DM's grew the file by a key per person forever and is dropped; a channel's is
+    what both UIs list, so a channel with no rules yet stays pickable after a restart."""
     hutbot.state.channel_config = {
         "C_RULES": {"default": {"wait_time": 600}},
         "C_SEEN": {},
@@ -187,7 +187,7 @@ async def test_saving_skips_a_conversation_with_no_rules():
     }
     with patch('fileutil.write_json_file', new=AsyncMock(return_value=True)) as written:
         await hutbot.persistence.save_configuration()
-    assert written.await_args.args[1] == {"C_RULES": {"default": {"wait_time": 600}}}
+    assert written.await_args.args[1] == {"C_RULES": {"default": {"wait_time": 600}}, "C_SEEN": {}}
 
 
 @pytest.mark.asyncio

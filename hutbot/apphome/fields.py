@@ -11,6 +11,7 @@ Depends on `constants` and `buttonutil`, both leaves, so it is testable with pla
 no Slack payloads.
 """
 
+import hashlib
 import json
 
 from ..buttonutil import format_config_list
@@ -65,6 +66,9 @@ BLOCK_NAME = "name"
 # the same way and an error about it always has a block to sit on.
 BLOCK_TARGET_TEMPLATE = "action_target_template"
 BLOCK_IMPORT = "import_json"
+# Not a block: set by a redraw on the pending config when the calendar URL comes from the form
+# rather than from storage, so the view shows it as typed instead of shortening it.
+TYPED_CALENDAR_URL = "calendar_url_typed"
 # A field's "insert a variable" select carries the field's own name plus this suffix, so the
 # handler knows which field to append to. Kept out of `SECTIONS`, so `read_section_values`
 # never mistakes the chosen variable for the field's value.
@@ -73,8 +77,9 @@ NON_FIELD_BLOCKS: tuple[str, ...] = (BLOCK_HOURS_END, BLOCK_TEAM_MODE, BLOCK_NAM
                                      BLOCK_TARGET_TEMPLATE, BLOCK_IMPORT)
 
 # Slack refuses an option whose value is the empty string, so the "nothing chosen" entry of a
-# select carries this instead and `fields` maps it back to `""` on the way in.
-NO_OPTION_VALUE = "__none__"
+# select carries this instead and `fields` maps it back to `""` on the way in — from a select
+# only, never from typed text. Parentheses are never part of a rule name, so it cannot be one.
+NO_OPTION_VALUE = "(none)"
 
 TEAM_MODE_ALL = "all"
 TEAM_MODE_ONLY = "only"
@@ -213,7 +218,26 @@ def decode_meta(raw: str) -> dict:
     row = meta.get("i")
     decoded["row"] = row if isinstance(row, int) else None
     decoded["variables_expanded"] = bool(meta.get("v"))
+    decoded["fingerprint"] = str(meta.get("h") or "")
+    revision = meta.get("r")
+    decoded["revision"] = revision if isinstance(revision, int) else 0
     return decoded
+
+
+# The "fingerprint" of a row form opened by Add: the row does not exist yet, and its save
+# appends to the list as it is then, whatever its length was when the form opened.
+NEW_ROW = "new"
+
+
+def row_fingerprint(row) -> str:
+    """A short digest of one condition or button row, as stored.
+
+    Rows are addressed by index, and an index outlives the row it pointed at once someone else
+    deletes or inserts one before it. A row form and a row menu carry the digest of the row
+    they were opened on, and a write whose index now holds a different row is refused.
+    """
+    raw = json.dumps(row, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]
 
 
 _MULTI_KEYS = ("selected_conversations", "selected_users", "selected_channels")
@@ -227,10 +251,12 @@ def _element_value(payload: dict):
         return None
     if 'selected_option' in payload:
         chosen = payload['selected_option']
-        return chosen.get('value') if isinstance(chosen, dict) else None
+        value = chosen.get('value') if isinstance(chosen, dict) else None
+        return "" if value == NO_OPTION_VALUE else value
     if 'selected_options' in payload:
         chosen = payload['selected_options'] or []
-        return [option.get('value') for option in chosen if isinstance(option, dict)]
+        return [option.get('value') for option in chosen
+                if isinstance(option, dict) and option.get('value') != NO_OPTION_VALUE]
     for key in _MULTI_KEYS:
         if key in payload:
             return list(payload[key] or [])
@@ -250,6 +276,49 @@ def read_block(values: dict, block: str):
     return None
 
 
+# Slack refuses an option whose value is longer than this, and a rule name has no length limit.
+SLACK_OPTION_VALUE_LIMIT = 150
+# Long values by the short stand-in `option_value` gave them. Filled as views are drawn, and
+# again from the channel's stored rule names before a form is read (`remember_option_values`),
+# so a form opened before a restart still reads back.
+_long_option_values: dict[str, str] = {}
+_STAND_IN_LENGTH = 41
+
+
+class UnresolvedOption(ValueError):
+    """A form names a stand-in nothing on record stands for: it is older than what it shows."""
+
+
+def option_value(value: str) -> str:
+    """`value`, or a stand-in for it that fits in an option (`#` is never part of a rule name)."""
+    value = str(value)
+    if len(value) <= SLACK_OPTION_VALUE_LIMIT:
+        return value
+    stand_in = "#" + hashlib.sha256(value.encode('utf-8')).hexdigest()[:_STAND_IN_LENGTH - 1]
+    _long_option_values[stand_in] = value
+    return stand_in
+
+
+def remember_option_values(values) -> None:
+    """Record the stand-ins of `values`, so a form drawn by an earlier process reads back."""
+    for value in values:
+        option_value(value)
+
+
+def option_value_of(raw: str) -> str:
+    """The value `option_value` stood in for; `UnresolvedOption` for a stand-in of nothing known."""
+    if raw in _long_option_values:
+        return _long_option_values[raw]
+    if raw.startswith("#") and len(raw) == _STAND_IN_LENGTH:
+        raise UnresolvedOption(raw)
+    return raw
+
+
+# Free text whose edges mean something, kept exactly as typed — as the setters and the backend
+# keep it: a pattern ` foo ` matches less than `foo`, and so does a condition value.
+RAW_TEXT_FIELDS = frozenset({"pattern", "value", "reply_message", "date_format", "time_format"})
+
+
 def _text(values: dict, block: str) -> str:
     """One block's value as the string the config stores.
 
@@ -262,11 +331,13 @@ def _text(values: dict, block: str) -> str:
     """
     raw = read_block(values, block)
     if isinstance(raw, list):
-        return format_config_list(str(item).strip() for item in raw
-                                  if str(item).strip() and item != NO_OPTION_VALUE)
-    if raw is None or raw == NO_OPTION_VALUE:
+        return format_config_list(option_value_of(str(item).strip()) for item in raw
+                                  if str(item).strip())
+    if raw is None:
         return ""
-    return str(raw).strip()
+    if field_of(block) in RAW_TEXT_FIELDS:
+        return str(raw)
+    return option_value_of(str(raw).strip())
 
 
 def _flag(values: dict, block: str) -> bool:
@@ -312,7 +383,8 @@ def _read_pattern(values: dict) -> dict:
     if block_id("pattern") not in (values or {}):
         return {}
     text = _text(values, block_id("pattern"))
-    # `None`, not `""`: the stored shape for "no pattern" (`validate_config_payload`).
+    # `None`, not `""`: the stored shape for "no pattern" (`validate_config_payload`). Only an
+    # empty field is no pattern; ` ` is a pattern, and a narrow one.
     return {"pattern": text or None}
 
 

@@ -116,14 +116,15 @@ async def is_configurable_channel(app: AsyncApp, channel_id: str) -> bool:
     bot reads their messages (to cancel a reminder, to handle a button press) and
     `get_channel_by_id` therefore knows them, but a rule there would have nothing to watch.
     Note that a group DM reports `is_channel` as well as `is_mpim`, so it has to be excluded by
-    name rather than by the absence of `is_channel`.
+    name rather than by the absence of `is_channel`. A private channel from before Slack merged
+    the two kinds can report `is_group` instead of `is_channel`, and counts as a channel.
 
     A channel the bot has left is excluded too. Its rules are kept and disabled — they come
     back when the bot is invited again — but until then it can neither post there nor read the
     channel's name, so offering it for editing only invites changes that can never fire.
     """
     info = await get_channel_info(app, channel_id)
-    return bool(info.get('is_channel')) and not info.get('is_mpim') \
+    return bool(info.get('is_channel') or info.get('is_group')) and not info.get('is_mpim') \
         and not info.get('is_im') and bool(info.get('is_member'))
 
 

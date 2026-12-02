@@ -11,6 +11,16 @@ from hutbot.apphome.fields import block_id
 
 CHANNEL = "C12345"
 USER = "U1"
+TEAM = "T0HOME"
+
+
+@pytest.fixture(autouse=True)
+def _full_member():
+    """Every user is a full member of the bot's workspace unless a test says otherwise."""
+    hutbot.state.bot_team_id = TEAM
+    with patch('hutbot.access._fetch_account',
+               new=AsyncMock(side_effect=lambda app, user_id: {"id": user_id, "team_id": TEAM})):
+        yield
 
 
 def _app():
@@ -331,6 +341,32 @@ async def test_a_calendar_feed_url_survives_a_save_of_another_section():
 
 
 @pytest.mark.asyncio
+async def test_the_calendar_form_shows_the_feed_shortened_once_and_saves_it_unchanged():
+    # The form is built from `ui_snapshot_configs`, which has already shortened the URL; what it
+    # shows has to be exactly what the backend reads back as "unchanged".
+    app = _app()
+    secret = "https://cal.example.com/SECRETTOKEN/rota.ics"
+    configs = _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG), "calendar_url": secret}})
+    with _slack():
+        await handlers.handle_action(app, _body(view_meta=fields.encode_meta(CHANNEL, "default")),
+                                     _action("hutbot_cfg:open:calendar",
+                                             value=fields.encode_meta(CHANNEL, "default")))
+    view = app.client.views_push.await_args.kwargs["view"]
+    shown = [block["element"] for block in view["blocks"]
+             if block.get("block_id") == block_id("calendar_url")][0]["initial_value"]
+    assert shown == "cal.example.com/…"
+
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "calendar"), callback_id=views.VIEW_SECTION,
+            values={**_element("calendar_builtin", _option(fields.NO_OPTION_VALUE)),
+                    **_element("calendar_url", _plain(shown))}))
+    assert ack.await_args.kwargs.get("response_action") != "errors"
+    assert configs["default"]["calendar_url"] == secret
+
+
+@pytest.mark.asyncio
 async def test_the_work_hours_pair_is_written_from_two_pickers():
     app = _app()
     configs = _seed()
@@ -469,6 +505,12 @@ async def test_deleting_a_condition_removes_only_that_row():
         await handlers.handle_action(
             app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
             _action("hutbot_cfg:row:conditions:menu:1", selected="delete:1"))
+    asked = app.client.views_push.await_args.kwargs["view"]
+    assert asked["callback_id"].endswith(views.VIEW_DELETE_ROW)
+    assert [row["value"] for row in configs["default"]["conditions"]] == ["v0", "v1", "v2"]
+    with _slack():
+        await handlers.handle_view_submission(app, AsyncMock(), _body(
+            asked["private_metadata"], callback_id=views.VIEW_DELETE_ROW))
     assert [row["value"] for row in configs["default"]["conditions"]] == ["v0", "v2"]
 
 
@@ -481,7 +523,7 @@ async def test_deleting_a_row_that_is_already_gone_says_so_instead_of_writing():
             app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
             _action("hutbot_cfg:row:conditions:menu:4", selected="delete:4"))
     assert configs["default"]["conditions"] == []
-    assert app.client.views_update.await_args.kwargs["view"]["title"]["text"] == "Not deleted"
+    assert app.client.views_push.await_args.kwargs["view"]["title"]["text"] == "Not deleted"
 
 
 @pytest.mark.asyncio
@@ -649,7 +691,7 @@ async def test_team_options_are_filtered_by_what_was_typed():
     _seed_user_caches()
     ack = AsyncMock()
     await handlers.handle_options(app, ack, {"action_id": "hutbot_cfg:options:teams",
-                                             "value": "plat"})
+                                             "value": "plat", "user": {"id": USER}})
     assert [option["value"] for option in ack.await_args.kwargs["options"]] == ["Platform"]
 
 
@@ -853,6 +895,20 @@ async def test_a_paste_a_setter_would_refuse_is_refused_here_too():
     folded = ack.await_args.kwargs["errors"][block_id(fields.BLOCK_IMPORT)]
     assert "Schedule:" in folded
     assert configs["default"]["trigger"] == TRIGGER_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_a_refused_paste_under_a_new_name_leaves_no_rule_behind():
+    # Creating the rule first and validating after would leave an enabled default rule.
+    app = _app()
+    configs = _seed()
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default"), callback_id=views.VIEW_IMPORT,
+            values=_import_values("fresh", '{"trigger": "cron", "cron": "nope"}')))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert "fresh" not in configs
 
 
 @pytest.mark.asyncio
@@ -1267,7 +1323,8 @@ async def test_the_opsgenie_schedules_are_offered_as_a_list():
          patch('hutbot.opsgenie.list_schedule_names',
                new=AsyncMock(return_value=(["Platform on-call", "Network on-call"], ""))):
         await handlers.handle_options(_app(), ack, {
-            "action_id": "hutbot_cfg:options:opsgenie_schedule_name", "value": "platf"})
+            "action_id": "hutbot_cfg:options:opsgenie_schedule_name", "value": "platf",
+            "user": {"id": USER}})
     assert [option["value"] for option in ack.await_args.kwargs["options"]] == ["Platform on-call"]
 
 
@@ -1280,7 +1337,7 @@ async def test_opsgenie_schedules_that_cannot_be_listed_are_logged_not_faked():
                new=AsyncMock(return_value=([], "OpsGenie on-call lookups are not configured."))), \
          patch('hutbot.apphome.handlers.log_warning') as warned:
         await handlers.handle_options(_app(), ack, {
-            "action_id": "hutbot_cfg:options:opsgenie_schedule_name"})
+            "action_id": "hutbot_cfg:options:opsgenie_schedule_name", "user": {"id": USER}})
     assert ack.await_args.kwargs["options"] == []
     assert "not configured" in warned.call_args.args[0]
 
@@ -1346,3 +1403,819 @@ async def test_the_deepest_route_through_the_ui_stays_within_slacks_three():
                                  _action("hutbot_cfg:variables:value"))
         assert depth == 3
 
+
+
+# --- who may configure: the same people who may run commands -----------------------------
+
+def _guest():
+    return patch('hutbot.access._fetch_account', new=AsyncMock(
+        return_value={"id": USER, "team_id": TEAM, "is_restricted": True}))
+
+
+@pytest.mark.asyncio
+async def test_a_guest_gets_a_refusal_instead_of_the_home_tab():
+    app = _app()
+    _seed()
+    with _slack(), _guest():
+        await handlers.handle_app_home_opened(app, {"tab": "home", "user": USER})
+    text = json.dumps(_published(app))
+    assert "guest accounts cannot run commands" in text
+    assert CHANNEL not in text
+
+
+@pytest.mark.asyncio
+async def test_a_guest_in_the_channel_opens_nothing():
+    app = _app()
+    _seed()
+    with _slack(), _guest():
+        await handlers.handle_action(app, _body(view_id=""),
+                                     _action("hutbot_cfg:pick_rule",
+                                             value=fields.encode_meta(CHANNEL)))
+    app.client.views_open.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_save_from_a_member_of_another_workspace_is_refused():
+    app = _app()
+    _seed()
+    ack = AsyncMock()
+    with _slack(), patch('hutbot.access._fetch_account', new=AsyncMock(
+            return_value={"id": USER, "team_id": "T0OTHER"})):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "trigger"), callback_id=views.VIEW_SECTION,
+            values=_element("wait_time", _plain("45"))))
+    assert ack.await_args.kwargs["response_action"] == "update"
+    assert "not a member of this workspace" in json.dumps(ack.await_args.kwargs["view"])
+    assert hutbot.state.channel_config[CHANNEL]["default"]["wait_time"] == DEFAULT_CONFIG["wait_time"]
+
+
+@pytest.mark.asyncio
+async def test_a_guest_is_offered_no_team_names():
+    _seed_user_caches()
+    ack = AsyncMock()
+    with _guest():
+        await handlers.handle_options(_app(), ack, {"action_id": "hutbot_cfg:options:teams",
+                                                    "value": "", "user": {"id": USER}})
+    assert ack.await_args.kwargs["options"] == []
+
+
+# --- post_channel: only into a channel the saver is in -------------------------------------
+
+def _post_channel_values(target):
+    return {**_element("action", _option(ACTION_POST_CHANNEL)),
+            **_element("action_target", {"type": "conversations_select",
+                                        "selected_conversation": target}),
+            **_element("reply_message", _plain("Heads up"))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_of_target", [True, False])
+async def test_a_rule_posts_only_into_a_channel_its_saver_is_in(member_of_target):
+    app = _app()
+    configs = _seed()
+    ack = AsyncMock()
+    in_channel = AsyncMock(side_effect=lambda app, channel_id, user_id:
+                           channel_id == CHANNEL or member_of_target)
+    with _slack(), patch('hutbot.slackcache.is_user_in_channel', new=in_channel):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "message"), callback_id=views.VIEW_SECTION,
+            values=_post_channel_values("C99999")))
+    in_channel.assert_any_await(app, "C99999", USER)
+    if member_of_target:
+        assert configs["default"]["action"] == ACTION_POST_CHANNEL
+        assert configs["default"]["action_target"] == "C99999"
+    else:
+        assert ack.await_args.kwargs["response_action"] == "errors"
+        assert "member of" in ack.await_args.kwargs["errors"][block_id("action_target")]
+        assert configs["default"]["action"] == DEFAULT_CONFIG["action"]
+
+
+# --- rows addressed by index, checked by content -------------------------------------------
+
+def _three_conditions():
+    rows = [{"variable": "message", "operator": "contains", "value": f"v{i}",
+             "case_sensitive": False} for i in range(3)]
+    return _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG), "conditions": rows}})
+
+
+def _fingerprint(index):
+    return fields.row_fingerprint(handlers._configs(CHANNEL)["default"]["conditions"][index])
+
+
+@pytest.mark.asyncio
+async def test_a_row_form_opened_before_someone_else_deleted_an_earlier_row_writes_nothing():
+    app = _app()
+    configs = _three_conditions()
+    opened_on = _fingerprint(1)
+    del configs["default"]["conditions"][0]  # index 1 is now "v2"
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "conditions", 1, extra={"h": opened_on}),
+            callback_id=views.VIEW_CONDITION_ROW, values=_condition_values(value="changed")))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert [row["value"] for row in configs["default"]["conditions"]] == ["v1", "v2"]
+
+
+@pytest.mark.asyncio
+async def test_a_row_form_whose_row_is_unchanged_saves_into_it():
+    app = _app()
+    configs = _three_conditions()
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "conditions", 1, extra={"h": _fingerprint(1)}),
+            callback_id=views.VIEW_CONDITION_ROW, values=_condition_values(value="changed")))
+    assert [row["value"] for row in configs["default"]["conditions"]] == ["v0", "changed", "v2"]
+
+
+@pytest.mark.asyncio
+async def test_a_stale_delete_from_the_list_deletes_nothing():
+    app = _app()
+    configs = _three_conditions()
+    drawn_for = _fingerprint(1)
+    del configs["default"]["conditions"][0]
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
+            _action("hutbot_cfg:row:conditions:menu:1", selected=f"delete:1:{drawn_for}"))
+    assert [row["value"] for row in configs["default"]["conditions"]] == ["v1", "v2"]
+    assert app.client.views_push.await_args.kwargs["view"]["title"]["text"] == "Not deleted"
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_delete_of_a_row_changed_meanwhile_deletes_nothing():
+    app = _app()
+    configs = _three_conditions()
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
+            _action("hutbot_cfg:row:conditions:menu:1", selected=f"delete:1:{_fingerprint(1)}"))
+    asked = app.client.views_push.await_args.kwargs["view"]
+    del configs["default"]["conditions"][0]
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            asked["private_metadata"], callback_id=views.VIEW_DELETE_ROW))
+    assert [row["value"] for row in configs["default"]["conditions"]] == ["v1", "v2"]
+    assert ack.await_args.kwargs["view"]["title"]["text"] == "Not deleted"
+
+
+def test_the_row_menu_names_the_row_it_was_drawn_for():
+    config = {**copy.deepcopy(DEFAULT_CONFIG),
+              "conditions": [{"variable": "message", "operator": "contains", "value": "v0",
+                              "case_sensitive": False}]}
+    view = views.conditions_view(handlers._meta(), CHANNEL, "default", config)
+    values = {option["value"] for block in view["blocks"]
+              for option in (block.get("accessory") or {}).get("options", [])}
+    fingerprint = fields.row_fingerprint(config["conditions"][0])
+    assert values == {f"edit:0:{fingerprint}", f"delete:0:{fingerprint}"}
+
+
+# --- redraws -------------------------------------------------------------------------------
+
+def _redrawn(app):
+    return app.client.views_update.await_args.kwargs["view"]
+
+
+def _target_element(view):
+    return [block["element"] for block in view["blocks"]
+            if block.get("block_id") == block_id("action_target")][0]
+
+
+@pytest.mark.asyncio
+async def test_ticking_the_template_box_turns_a_user_picker_into_text():
+    app = _app()
+    _seed()
+    values = {**_element("action", _option(ACTION_DM_USER)),
+              **_element(fields.BLOCK_TARGET_TEMPLATE,
+                         {"type": "checkboxes", "selected_options": [{"value": "on"}]}),
+              **_element("action_target", {"type": "users_select", "selected_user": "U77777"}),
+              **_element("reply_message", _plain("Hi"))}
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "message"), values=values),
+            _action(f"hutbot_cfg:render:{fields.BLOCK_TARGET_TEMPLATE}"))
+    assert _target_element(_redrawn(app))["type"] == "plain_text_input"
+
+
+@pytest.mark.asyncio
+async def test_switching_from_a_channel_to_a_user_target_starts_the_user_picker_empty():
+    # Slack refuses a whole view whose users_select starts on a channel id.
+    app = _app()
+    _seed()
+    values = {**_element("action", _option(ACTION_DM_USER)),
+              **_element("action_target", {"type": "conversations_select",
+                                          "selected_conversation": "C99999"}),
+              **_element("reply_message", _plain("Hi"))}
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "message"), values=values),
+            _action("hutbot_cfg:render:action"))
+    element = _target_element(_redrawn(app))
+    assert element["type"] == "users_select"
+    assert "initial_user" not in element
+
+
+@pytest.mark.asyncio
+async def test_every_redraw_gives_the_inputs_a_new_identity_so_slack_shows_the_new_values():
+    # Slack keeps typed input over `initial_value` while block and action id stay the same, so
+    # an inserted variable would otherwise never appear.
+    app = _app()
+    _seed()
+    values = {**_element("action", _option(ACTION_REPLY)),
+              **_element("reply_message", _plain("Hi")),
+              **_pick("reply_message", "user")}
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "message"), values=values),
+            _action("hutbot_cfg:render:reply_message:pick"))
+    first = _redrawn(app)
+    inputs = [block["element"]["action_id"] for block in first["blocks"]
+              if block.get("type") == "input"]
+    assert inputs and all(action.endswith(":r1") for action in inputs)
+
+    with _slack():
+        await handlers.handle_action(
+            app, _body(first["private_metadata"], values=values),
+            _action("hutbot_cfg:render:action:r1"))
+    assert all(block["element"]["action_id"].endswith(":r2")
+               for block in _redrawn(app)["blocks"] if block.get("type") == "input")
+
+
+@pytest.mark.asyncio
+async def test_two_rows_added_at_the_same_time_are_both_kept():
+    # Both Add forms opened on a list of three, so both carry index 3.
+    app = _app()
+    configs = _three_conditions()
+    for value in ("first", "second"):
+        ack = AsyncMock()
+        with _slack():
+            await handlers.handle_view_submission(app, ack, _body(
+                fields.encode_meta(CHANNEL, "default", "conditions", 3,
+                                   extra={"h": fields.NEW_ROW}),
+                callback_id=views.VIEW_CONDITION_ROW, values=_condition_values(value=value)))
+    assert [row["value"] for row in configs["default"]["conditions"]] == \
+        ["v0", "v1", "v2", "first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_new_row_reports_on_the_form_it_came_from():
+    app = _app()
+    configs = _three_conditions()
+    configs["default"]["conditions"].append(
+        {"variable": "message", "operator": "contains", "value": "v3", "case_sensitive": False})
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "conditions", 3, extra={"h": fields.NEW_ROW}),
+            callback_id=views.VIEW_CONDITION_ROW,
+            values=_condition_values(operator="regex", value="(unclosed")))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert block_id("value") in ack.await_args.kwargs["errors"]
+    assert len(configs["default"]["conditions"]) == 4
+
+
+# --- Slack's three-second deadline ---------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_slow_save_is_acked_in_time_and_then_shows_its_outcome():
+    app = _app()
+    configs = _seed()
+    ack = AsyncMock()
+    real_apply = hutbot.webui_backend.ui_apply_config
+
+    async def slow_apply(*args, **kwargs):
+        await asyncio.sleep(0.1)
+        return await real_apply(*args, **kwargs)
+
+    with _slack(), patch.object(handlers, '_ACK_DEADLINE_SECONDS', 0.01), \
+         patch('hutbot.webui_backend.ui_apply_config', new=slow_apply):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "trigger"), callback_id=views.VIEW_SECTION,
+            values=_element("wait_time", _plain("45"))))
+    ack.assert_awaited_once()
+    saving = ack.await_args.kwargs["view"]
+    assert "Saving…" in saving["blocks"][0]["elements"][0]["text"]
+    assert saving["callback_id"].endswith(views.VIEW_SECTION)
+    assert configs["default"]["wait_time"] == 2700
+    final = [call.kwargs for call in app.client.views_update.await_args_list
+             if call.kwargs.get("view_id") == "V1"][-1]["view"]
+    assert "Saving…" not in json.dumps(final, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_refused_save_lists_why_in_place_of_the_form():
+    app = _app()
+    _seed()
+    ack = AsyncMock()
+
+    async def slow_refusal(*args, **kwargs):
+        await asyncio.sleep(0.1)
+        return False, {"wait_time": "Too long."}
+
+    with _slack(), patch.object(handlers, '_ACK_DEADLINE_SECONDS', 0.01), \
+         patch('hutbot.webui_backend.ui_apply_config', new=slow_refusal):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "trigger"), callback_id=views.VIEW_SECTION,
+            values=_element("wait_time", _plain("45"))))
+    ack.assert_awaited_once()
+    final = app.client.views_update.await_args.kwargs
+    assert final["view_id"] == "V1"
+    assert "Too long." in json.dumps(final["view"]["blocks"][0])
+    # The form itself comes back, with its inputs under the same ids, so what was typed stays.
+    assert final["view"]["callback_id"].endswith(views.VIEW_SECTION)
+    assert "state" not in final["view"] and "id" not in final["view"]
+
+
+@pytest.mark.asyncio
+async def test_two_overlapping_saves_in_one_channel_both_land():
+    # Each reads the stored rule, overlays its form and writes the whole rule back; unserialized,
+    # the second would write over the first.
+    app = _app()
+    configs = _three_conditions()
+    real_apply = hutbot.webui_backend.ui_apply_config
+
+    async def slow_apply(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        return await real_apply(*args, **kwargs)
+
+    async def add(value):
+        # Two people's forms, so two views.
+        with patch('hutbot.webui_backend.ui_apply_config', new=slow_apply):
+            await handlers.handle_view_submission(app, AsyncMock(), _body(
+                fields.encode_meta(CHANNEL, "default", "conditions", 3,
+                                   extra={"h": fields.NEW_ROW}), view_id=f"V-{value}",
+                callback_id=views.VIEW_CONDITION_ROW, values=_condition_values(value=value)))
+
+    with _slack():
+        await asyncio.gather(add("first"), add("second"))
+    assert sorted(row["value"] for row in configs["default"]["conditions"][3:]) == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_an_import_under_a_new_name_creates_the_rule_from_the_paste_in_one_write():
+    app = _app()
+    configs = _seed()
+    created = []
+    real_save = AsyncMock(side_effect=lambda: created.append(
+        copy.deepcopy(hutbot.state.channel_config[CHANNEL].get("fresh"))))
+    with _slack(), patch('hutbot.persistence.save_configuration', new=real_save):
+        await handlers.handle_view_submission(app, AsyncMock(), _body(
+            fields.encode_meta(CHANNEL, "default"), callback_id=views.VIEW_IMPORT,
+            values=_import_values("fresh", '{"enabled": false}')))
+    assert configs["fresh"]["enabled"] is False
+    assert created == [configs["fresh"]]  # never stored with the defaults first
+
+
+@pytest.mark.asyncio
+async def test_a_save_refuses_to_write_over_a_change_made_elsewhere_while_it_was_validated():
+    app = _app()
+    configs = _seed()
+    real_validate = hutbot.webui_backend.validate_config_payload
+
+    async def validate_while_a_slash_command_edits(*args, **kwargs):
+        result = await real_validate(*args, **kwargs)
+        configs["default"]["reply_message"] = "Set by a slash command meanwhile"
+        return result
+
+    ack = AsyncMock()
+    with _slack(), patch('hutbot.webui_backend.validate_config_payload',
+                         new=validate_while_a_slash_command_edits):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "trigger"), callback_id=views.VIEW_SECTION,
+            values=_element("wait_time", _plain("45"))))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert configs["default"]["reply_message"] == "Set by a slash command meanwhile"
+    assert configs["default"]["wait_time"] == DEFAULT_CONFIG["wait_time"]
+
+
+# --- OpsGenie schedule options: cached, and answered within Slack's deadline ----------------
+
+def _schedule_request(value=""):
+    return {"action_id": "hutbot_cfg:options:opsgenie_schedule_name", "value": value,
+            "user": {"id": USER}}
+
+
+@pytest.mark.asyncio
+async def test_the_schedules_are_read_once_for_many_keystrokes():
+    listing = AsyncMock(return_value=(["Platform on-call"], ""))
+    with patch('hutbot.opsgenie.load_opsgenie_tokens', return_value=OpsGenieTokens("a", "api")), \
+         patch('hutbot.opsgenie.list_schedule_names', new=listing):
+        for typed in ("p", "pl", "pla"):
+            ack = AsyncMock()
+            await handlers.handle_options(_app(), ack, _schedule_request(typed))
+            assert [option["value"] for option in ack.await_args.kwargs["options"]] == ["Platform on-call"]
+    listing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_schedule_listing_is_answered_in_time_and_serves_the_next_request():
+    async def slow_listing(token):
+        await asyncio.sleep(0.1)
+        return ["Platform on-call"], ""
+
+    with patch('hutbot.opsgenie.load_opsgenie_tokens', return_value=OpsGenieTokens("a", "api")), \
+         patch('hutbot.opsgenie.list_schedule_names', new=slow_listing), \
+         patch.object(handlers, '_OPTIONS_DEADLINE_SECONDS', 0.01):
+        ack = AsyncMock()
+        await handlers.handle_options(_app(), ack, _schedule_request())
+        assert ack.await_args.kwargs["options"] == []
+        await hutbot.state._opsgenie_schedule_refresh
+        ack = AsyncMock()
+        await handlers.handle_options(_app(), ack, _schedule_request())
+        assert [option["value"] for option in ack.await_args.kwargs["options"]] == ["Platform on-call"]
+
+
+@pytest.mark.asyncio
+async def test_a_feed_url_swapped_for_another_on_the_same_host_counts_as_a_change_meanwhile():
+    # Both URLs show as `cal.example.com/…`, so a redacted comparison would miss the swap and
+    # the save would write the old feed back.
+    app = _app()
+    configs = _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG),
+                                 "calendar_url": "https://cal.example.com/OLD/rota.ics"}})
+    real_validate = hutbot.webui_backend.validate_config_payload
+
+    async def validate_while_the_feed_changes(*args, **kwargs):
+        result = await real_validate(*args, **kwargs)
+        configs["default"]["calendar_url"] = "https://cal.example.com/NEW/rota.ics"
+        return result
+
+    ack = AsyncMock()
+    with _slack(), patch('hutbot.webui_backend.validate_config_payload',
+                         new=validate_while_the_feed_changes):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "trigger"), callback_id=views.VIEW_SECTION,
+            values=_element("wait_time", _plain("45"))))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert configs["default"]["calendar_url"] == "https://cal.example.com/NEW/rota.ics"
+
+
+# --- a trigger is spent before it expires ---------------------------------------------------
+
+def _slow_access(refusal=""):
+    async def slow(app, user_id, actor_is_bot=False):
+        await asyncio.sleep(0.05)
+        return refusal
+    return patch('hutbot.access.command_refusal', new=slow)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_check_opens_a_loading_view_in_time_and_then_fills_it():
+    app = _app()
+    _seed()
+    app.client.views_open.return_value = {"view": {"id": "VLOAD"}}
+    with _slack(), _slow_access(), patch.object(handlers, '_TRIGGER_DEADLINE_SECONDS', 0.01):
+        await handlers.handle_action(app, _body(view_id=""),
+                                     _action("hutbot_cfg:pick_rule",
+                                             value=fields.encode_meta(CHANNEL)))
+    assert app.client.views_open.await_args.kwargs["view"]["title"]["text"] == "Loading…"
+    filled = app.client.views_update.await_args.kwargs
+    assert filled["view_id"] == "VLOAD"
+    assert filled["view"]["title"]["text"] == "Pick a rule"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_refusal_says_so_in_the_loading_view():
+    app = _app()
+    _seed()
+    app.client.views_push.return_value = {"view": {"id": "VLOAD"}}
+    with _slack(), _slow_access("guest accounts cannot run commands"), \
+         patch.object(handlers, '_TRIGGER_DEADLINE_SECONDS', 0.01):
+        await handlers.handle_action(app, _body(fields.encode_meta(CHANNEL, "default")),
+                                     _action("hutbot_cfg:open:trigger",
+                                             value=fields.encode_meta(CHANNEL, "default")))
+    filled = app.client.views_update.await_args.kwargs
+    assert filled["view_id"] == "VLOAD"
+    assert "guest accounts cannot run commands" in json.dumps(filled["view"])
+
+
+@pytest.mark.asyncio
+async def test_a_quick_check_opens_the_view_directly():
+    app = _app()
+    _seed()
+    with _slack():
+        await handlers.handle_action(app, _body(view_id=""),
+                                     _action("hutbot_cfg:pick_rule",
+                                             value=fields.encode_meta(CHANNEL)))
+    app.client.views_open.assert_awaited_once()
+    assert app.client.views_open.await_args.kwargs["view"]["title"]["text"] == "Pick a rule"
+
+
+@pytest.mark.asyncio
+async def test_a_redraw_gives_back_a_calendar_url_just_typed_in_full():
+    app = _app()
+    _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG), "calendar_builtin": "hotline"}})
+    typed = "https://cal.example.com/NEWTOKEN/rota.ics"
+    values = {**_element("calendar_builtin", _option(fields.NO_OPTION_VALUE)),
+              **_element("calendar_url", _plain(typed))}
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "calendar"), values=values),
+            _action("hutbot_cfg:render:calendar_builtin"))
+    element = [block["element"] for block in _redrawn(app)["blocks"]
+               if block.get("block_id") == block_id("calendar_url")][0]
+    assert element["initial_value"] == typed
+
+
+@pytest.mark.asyncio
+async def test_a_redraw_sends_the_views_hash_and_yields_to_a_newer_one():
+    # Two quick changes to a select can finish out of order; the older redraw must not win.
+    app = _app()
+    _seed()
+
+    async def newer_landed_meanwhile(view_id, view, hash=None):
+        hutbot.state._apphome_latest_redraw[view_id] += 1  # a newer interaction arrived
+        raise SlackApiError("stale", {"ok": False, "error": "hash_conflict"})
+
+    app.client.views_update.side_effect = newer_landed_meanwhile
+    body = _body(fields.encode_meta(CHANNEL, "default", "trigger"),
+                 values=_element("trigger", _option(TRIGGER_MESSAGE)))
+    body["view"]["hash"] = "H1"
+    with _slack(), patch('hutbot.apphome.handlers.log_error') as logged:
+        await handlers.handle_action(app, body, _action("hutbot_cfg:render:trigger"))
+    app.client.views_update.assert_awaited_once()
+    assert app.client.views_update.await_args.kwargs["hash"] == "H1"
+    logged.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_options_request_whose_check_is_slow_is_answered_empty_in_time():
+    async def slow_check(app, user_id, actor_is_bot=False):
+        await asyncio.sleep(0.1)
+        return ""
+
+    ack = AsyncMock()
+    _seed_user_caches()
+    with patch('hutbot.access.command_refusal', new=slow_check), \
+         patch.object(handlers, '_OPTIONS_DEADLINE_SECONDS', 0.01):
+        await handlers.handle_options(_app(), ack, {"action_id": "hutbot_cfg:options:teams",
+                                                    "value": "", "user": {"id": USER}})
+    assert ack.await_args.kwargs["options"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_save_of_a_form_still_saving_is_refused():
+    app = _app()
+    configs = _three_conditions()
+    real_apply = hutbot.webui_backend.ui_apply_config
+
+    async def slow_apply(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        return await real_apply(*args, **kwargs)
+
+    acks = [AsyncMock(), AsyncMock()]
+
+    async def submit(ack):
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "conditions", 3, extra={"h": fields.NEW_ROW}),
+            view_id="VFORM", callback_id=views.VIEW_CONDITION_ROW,
+            values=_condition_values(value="once")))
+
+    with _slack(), patch('hutbot.webui_backend.ui_apply_config', new=slow_apply):
+        await asyncio.gather(submit(acks[0]), submit(acks[1]))
+    assert [row["value"] for row in configs["default"]["conditions"]].count("once") == 1
+    assert acks[1].await_args.kwargs["response_action"] == "errors"
+
+
+@pytest.mark.asyncio
+async def test_two_quick_redraws_from_one_view_end_on_the_newer_selection():
+    app = _app()
+    _seed()
+    landed = []
+
+    async def views_update(view_id, view, hash=None):
+        # The older redraw lands first; the newer one then carries a stale hash.
+        if hash is not None and landed:
+            raise SlackApiError("stale", {"ok": False, "error": "hash_conflict"})
+        landed.append(view)
+
+    app.client.views_update.side_effect = views_update
+    release_older = asyncio.Event()
+    real_check = handlers._edit_refusal
+
+    async def check(app_, channel_id, user_id):
+        if not release_older.is_set() and not check.seen:
+            check.seen = True
+            await release_older.wait()
+        return await real_check(app_, channel_id, user_id)
+    check.seen = False
+
+    def body_for(trigger):
+        body = _body(fields.encode_meta(CHANNEL, "default", "trigger"),
+                     values=_element("trigger", _option(trigger)))
+        body["view"]["hash"] = "H1"
+        return body
+
+    async def newer_then_release():
+        await handlers.handle_action(app, body_for("manual"), _action("hutbot_cfg:render:trigger"))
+
+    with _slack(), patch.object(handlers, '_edit_refusal', new=check):
+        older = asyncio.ensure_future(
+            handlers.handle_action(app, body_for("cron"), _action("hutbot_cfg:render:trigger")))
+        await asyncio.sleep(0)
+        newer = asyncio.ensure_future(newer_then_release())
+        await asyncio.sleep(0.01)
+        release_older.set()
+        await asyncio.gather(older, newer)
+
+    last = landed[-1]
+    trigger = [block["element"] for block in last["blocks"]
+               if block.get("block_id") == block_id("trigger")][0]
+    assert trigger["initial_option"]["value"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_two_redraws_from_one_view_give_their_inputs_different_ids():
+    app = _app()
+    _seed()
+    for trigger in ("cron", "manual"):
+        with _slack():
+            await handlers.handle_action(
+                app, _body(fields.encode_meta(CHANNEL, "default", "trigger"),
+                           values=_element("trigger", _option(trigger))),
+                _action("hutbot_cfg:render:trigger"))
+    first, second = [call.kwargs["view"] for call in app.client.views_update.await_args_list[-2:]]
+    ids = lambda view: {block["element"]["action_id"] for block in view["blocks"]
+                        if block.get("type") == "input"}
+    assert ids(first).isdisjoint(ids(second))
+
+
+@pytest.mark.asyncio
+async def test_a_long_rule_name_reads_back_after_a_restart():
+    # The stand-in mapping lives in memory; the names on record rebuild it.
+    app = _app()
+    long_name = "r" * 200
+    configs = _seed({"default": copy.deepcopy(DEFAULT_CONFIG), long_name: copy.deepcopy(DEFAULT_CONFIG)})
+    stand_in = fields.option_value(long_name)
+    fields._long_option_values.clear()  # what a restart leaves
+    values = {**_element("label", _plain("Escalate")), **_element("action", _option("config")),
+              **_element("value", {"type": "multi_static_select",
+                                   "selected_options": [{"value": stand_in}]})}
+    with _slack():
+        await handlers.handle_view_submission(app, AsyncMock(), _body(
+            fields.encode_meta(CHANNEL, "default", "buttons", 0, extra={"h": fields.NEW_ROW}),
+            callback_id=views.VIEW_BUTTON_ROW, values=values))
+    assert configs["default"]["buttons"][0]["value"] == long_name
+
+
+@pytest.mark.asyncio
+async def test_a_stand_in_for_a_rule_that_is_gone_is_refused_not_saved():
+    app = _app()
+    configs = _seed()
+    stand_in = fields.option_value("g" * 200)
+    fields._long_option_values.clear()
+    values = {**_element("label", _plain("Escalate")), **_element("action", _option("config")),
+              **_element("value", {"type": "multi_static_select",
+                                   "selected_options": [{"value": stand_in}]})}
+    ack = AsyncMock()
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "buttons", 0, extra={"h": fields.NEW_ROW}),
+            callback_id=views.VIEW_BUTTON_ROW, values=values))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert configs["default"].get("buttons") in (None, [])
+
+
+@pytest.mark.asyncio
+async def test_a_redraw_after_a_restart_moves_past_the_forms_own_revision():
+    app = _app()
+    _seed()
+    meta = fields.encode_meta(CHANNEL, "default", "trigger", extra={"r": 7})
+    with _slack():
+        await handlers.handle_action(app, _body(meta, values=_element("trigger", _option("cron"))),
+                                     _action("hutbot_cfg:render:trigger:r7"))
+    redrawn = app.client.views_update.await_args.kwargs["view"]
+    assert fields.decode_meta(redrawn["private_metadata"])["revision"] > 7
+
+
+@pytest.mark.asyncio
+async def test_a_button_text_too_long_to_show_survives_a_save_of_its_row():
+    app = _app()
+    long_text = "x" * 3500
+    configs = _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG),
+                                 "buttons": [{"label": "Ack", "action": "ack", "value": long_text}]}})
+    row_form = views.button_row_view(handlers._meta(), CHANNEL, "default", 0,
+                                     configs["default"]["buttons"][0])
+    assert block_id("value") not in views.view_block_ids(row_form)
+    values = {**_element("label", _plain("Acknowledge")), **_element("action", _option("ack"))}
+    with _slack():
+        await handlers.handle_view_submission(app, AsyncMock(), _body(
+            row_form["private_metadata"], callback_id=views.VIEW_BUTTON_ROW, values=values))
+    assert configs["default"]["buttons"][0] == {"label": "Acknowledge", "action": "ack",
+                                                "value": long_text}
+
+
+@pytest.mark.asyncio
+async def test_more_channels_than_a_select_holds_are_searched_instead():
+    channels = [{"id": f"C{i:05}", "name": f"team-{i:03}"} for i in range(130)]
+    view = views.home_view(handlers._meta(), "C00120", channels, {})
+    picker = view["blocks"][1]["elements"][0]
+    assert picker["type"] == "external_select"
+    assert picker["initial_option"]["value"] == "C00120"
+
+    ack = AsyncMock()
+    with _slack(), patch('hutbot.webui_backend.list_user_config_channels',
+                         new=AsyncMock(return_value=channels)):
+        await handlers.handle_options(_app(), ack, {"action_id": picker["action_id"],
+                                                    "value": "team-12", "user": {"id": USER}})
+    values = [option["value"] for option in ack.await_args.kwargs["options"]]
+    assert "C00125" in values and "C00001" not in values
+
+    app = _app()
+    _seed()
+    with _slack(), patch('hutbot.webui_backend.list_user_config_channels',
+                         new=AsyncMock(return_value=[{"id": CHANNEL, "name": "general"}])):
+        await handlers.handle_action(app, _home_body(), {"action_id": picker["action_id"],
+                                                         "selected_option": {"value": CHANNEL}})
+    assert hutbot.state.home_tab_channel[USER] == CHANNEL
+
+
+@pytest.mark.asyncio
+async def test_a_refused_condition_mode_change_says_why():
+    app = _app()
+    configs = _seed()
+    with _slack(), patch('hutbot.webui_backend.ui_apply_config',
+                         new=AsyncMock(return_value=(False, {"calendar_builtin": "Unknown calendar."}))):
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
+            {"action_id": "hutbot_cfg:field:conditions_mode", "selected_option": {"value": "any"}})
+    assert "Unknown calendar." in json.dumps(app.client.views_push.await_args.kwargs["view"])
+
+
+@pytest.mark.asyncio
+async def test_a_redrawn_row_form_still_leaves_out_a_text_too_long_to_show():
+    app = _app()
+    long_text = "x" * 3500
+    configs = _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG),
+                                 "buttons": [{"label": "Ack", "action": "ack", "value": long_text}]}})
+    row_form = views.button_row_view(handlers._meta(), CHANNEL, "default", 0,
+                                     configs["default"]["buttons"][0])
+    values = {**_element("label", _plain("Ack")), **_element("action", _option("ack"))}
+    with _slack():
+        await handlers.handle_action(app, _body(row_form["private_metadata"], values=values),
+                                     _action("hutbot_cfg:variables"))
+    assert block_id("value") not in views.view_block_ids(_redrawn(app))
+
+
+@pytest.mark.asyncio
+async def test_only_these_teams_with_no_team_is_refused_rather_than_saved_as_everyone():
+    app = _app()
+    configs = _seed()
+    ack = AsyncMock()
+    values = {**_element(fields.BLOCK_TEAM_MODE, _option(fields.TEAM_MODE_ONLY)),
+              **_element("included_teams", {"type": "multi_external_select", "selected_options": []})}
+    with _slack():
+        await handlers.handle_view_submission(app, ack, _body(
+            fields.encode_meta(CHANNEL, "default", "filters"), callback_id=views.VIEW_SECTION,
+            values=values))
+    assert ack.await_args.kwargs["response_action"] == "errors"
+    assert block_id("included_teams") in ack.await_args.kwargs["errors"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_condition_mode_change_does_not_leave_the_loading_view_up():
+    app = _app()
+    _seed()
+    app.client.views_push.return_value = {"view": {"id": "VLOAD"}}
+    with _slack(), _slow_access(), patch.object(handlers, '_TRIGGER_DEADLINE_SECONDS', 0.01):
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "conditions")),
+            {"action_id": "hutbot_cfg:field:conditions_mode", "selected_option": {"value": "any"}})
+    held = [call.kwargs for call in app.client.views_update.await_args_list
+            if call.kwargs["view_id"] == "VLOAD"]
+    assert held and held[-1]["view"]["title"]["text"] != "Loading…"
+
+
+@pytest.mark.asyncio
+async def test_a_variable_that_would_overflow_the_field_is_not_inserted_and_the_draft_stays():
+    app = _app()
+    _seed()
+    draft = "x" * 2995
+    values = {**_element("action", _option(ACTION_REPLY)),
+              **_element("reply_message", _plain(draft)),
+              **_pick("reply_message", "message")}
+    with _slack():
+        await handlers.handle_action(
+            app, _body(fields.encode_meta(CHANNEL, "default", "message"), values=values),
+            _action("hutbot_cfg:render:reply_message:pick"))
+    element = [block["element"] for block in _redrawn(app)["blocks"]
+               if block.get("block_id") == block_id("reply_message")][0]
+    assert element["initial_value"] == draft
+
+
+@pytest.mark.asyncio
+async def test_a_button_running_more_rules_than_a_select_shows_keeps_them_on_save():
+    app = _app()
+    many = ", ".join(f"r{i:03}" for i in range(120))
+    configs = _seed({"default": {**copy.deepcopy(DEFAULT_CONFIG),
+                                 "buttons": [{"label": "All", "action": "config", "value": many}]}})
+    row_form = views.button_row_view(handlers._meta(), CHANNEL, "default", 0,
+                                     configs["default"]["buttons"][0])
+    assert block_id("value") not in views.view_block_ids(row_form)
+    assert "120 rules" in json.dumps(row_form)
+    stored = copy.deepcopy(configs["default"]["buttons"][0])
+    row = handlers._with_unshown_long_text(
+        {"label": "All", "action": "config", "value": ""}, {}, CHANNEL, "default", "buttons", 0,
+        fields.decode_meta(row_form["private_metadata"])["fingerprint"])
+    assert row["value"] == stored["value"]

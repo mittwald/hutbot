@@ -777,3 +777,18 @@ async def test_the_ui_refuses_a_templated_post_channel_target():
     _, errors = await validate_config_payload(payload, _ui_app(), "C1", None, actor_id="U1")
 
     assert "fixed channel" in errors["action_target"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target,ok", [
+    ("@sre", True),
+    ("<@U1> <@U2>", True),
+    ("alice@example.com, bob@example.com", True),
+    ("{{calendar_attendee_users}}", True),
+    ("@alice, @bob", False),
+])
+async def test_a_group_dm_names_one_user_group_or_people(target, ok):
+    from hutbot.webui_backend import validate_config_payload
+    payload = {**DEFAULT_CONFIG, "action": ACTION_GROUP_DM, "action_target": target}
+    _, errors = await validate_config_payload(payload, AsyncMock(), "C1")
+    assert ("action_target" not in errors) is ok

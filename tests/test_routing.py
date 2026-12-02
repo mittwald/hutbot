@@ -695,7 +695,8 @@ async def test_an_error_while_handling_a_config_ui_action_says_which_interaction
     action = {"action_id": "hutbot_cfg:pick_rule",
               "value": hutbot.apphome.fields.encode_meta("C1")}
 
-    with patch('hutbot.slackcache.is_user_in_channel', new=AsyncMock(return_value=True)):
+    with patch('hutbot.access.command_refusal', new=AsyncMock(return_value="")), \
+         patch('hutbot.slackcache.is_user_in_channel', new=AsyncMock(return_value=True)):
         await listener(AsyncMock(), {"user": {"id": "U1"}, "trigger_id": "T1"}, action, None)
 
     assert "ERROR [config UI hutbot_cfg:pick_rule on C1 from U1]: " \
@@ -726,7 +727,8 @@ async def test_an_error_while_publishing_the_home_tab_says_whose_it_was(capsys):
     app.client = AsyncMock()
     app.client.views_publish = AsyncMock(side_effect=SlackApiError("no", {"error": "internal_error"}))
 
-    with patch('hutbot.slackcache.get_user_by_id',
+    with patch('hutbot.access.command_refusal', new=AsyncMock(return_value="")), \
+         patch('hutbot.slackcache.get_user_by_id',
                new=AsyncMock(return_value=User(id="U1", name="someuser", real_name="X",
                                                team=TEAM_UNKNOWN))):
         await captured["event"]["app_home_opened"]({"event": {"tab": "home", "user": "U1"}}, None)

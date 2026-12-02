@@ -29,7 +29,7 @@ The budget, which nothing may exceed:
 
 * 1 — the rule hub, the only `views.open`.
 * 2 — a section form, a row list, an export or an import, all pushed from the hub.
-* 3 — a row form or the escalation form, pushed from a list.
+* 3 — a row form, a row's delete confirmation or the escalation form, pushed from a list.
 
 Nothing goes deeper, because the variable reference is not a view of its own: Block Kit has no
 collapsible section, so the reference is folded into the form that asked for it, and the fold
@@ -38,7 +38,8 @@ form already sitting at the bottom of the budget. Every form is pushed, so no vi
 Back button of its own; Slack draws one for each of them.
 """
 
-import json
+import asyncio
+import time
 
 from slack_bolt.async_app import AsyncApp
 from slack_sdk.errors import SlackApiError
@@ -47,6 +48,7 @@ from logutil import log, log_error, log_warning
 
 from . import fields
 from . import views
+from .. import access
 from .. import configexport
 from .. import opsgenie
 from .. import slackcache
@@ -163,15 +165,22 @@ def _configs(channel_id: str) -> dict:
     return webui_backend.ui_snapshot_configs(channel_id)
 
 
-async def _may_edit(app: AsyncApp, channel_id: str, user_id: str) -> bool:
-    """Whether this user may edit this channel's rules.
+async def _edit_refusal(app: AsyncApp, channel_id: str, user_id: str) -> str:
+    """Why this user may not edit this channel's rules, or "" when they may.
 
+    The same people who may run commands (`access.command_refusal`: full members of this
+    workspace, no guests, no Slack Connect members), and only in a channel they are in.
     Re-checked on every interaction rather than once: a modal outlives the membership it was
     opened with, and so does the ephemeral `show config` the Edit button sits on.
     """
     if not channel_id or not user_id:
-        return False
-    return await slackcache.is_user_in_channel(app, channel_id, user_id)
+        return "no channel or user to check"
+    refusal = await access.command_refusal(app, user_id)
+    if refusal:
+        return refusal
+    if not await slackcache.is_user_in_channel(app, channel_id, user_id):
+        return "the user is not a member of the channel"
+    return ""
 
 
 # --- the Home tab ---------------------------------------------------------------------
@@ -179,6 +188,13 @@ async def _may_edit(app: AsyncApp, channel_id: str, user_id: str) -> bool:
 async def refresh_home(app: AsyncApp, user_id: str, channel_id: str = "") -> None:
     """Publish this user's Home tab, for `channel_id` or for wherever they last were."""
     if not user_id:
+        return
+    refusal = await access.command_refusal(app, user_id)
+    if refusal:
+        # Not even the list of rules: it names channels, people and calendars, which is what
+        # `access` keeps from guests and from other organizations.
+        log_warning(f"Config UI: refused the Home tab: {refusal}.")
+        await _publish_home(app, user_id, views.refused_home_view(_meta(), refusal))
         return
     user = await slackcache.get_user_by_id(app, user_id)
     channels = await webui_backend.list_user_config_channels(app, user) if user else []
@@ -189,7 +205,10 @@ async def refresh_home(app: AsyncApp, user_id: str, channel_id: str = "") -> Non
     # Recorded even when empty: the key is also how a later mutation knows this process has
     # published a tab for this user and that refreshing it is worth a call.
     state.home_tab_channel[user_id] = chosen
-    view = views.home_view(_meta(), chosen, channels, _configs(chosen))
+    await _publish_home(app, user_id, views.home_view(_meta(), chosen, channels, _configs(chosen)))
+
+
+async def _publish_home(app: AsyncApp, user_id: str, view: dict) -> None:
     try:
         await app.client.views_publish(user_id=user_id, view=view)
     except SlackApiError as e:
@@ -223,17 +242,74 @@ async def handle_app_home_opened(app: AsyncApp, event: dict) -> None:
 
 # --- opening and navigating views -----------------------------------------------------
 
+# A `trigger_id` expires three seconds after the click. Checking who clicked usually takes a
+# fraction of that, but a cold cache or a retried lookup can take longer; then a "Loading…" view
+# takes the trigger in time, and the view the click asked for replaces it once it is known.
+_TRIGGER_DEADLINE_SECONDS = 2.0
+# Where `_hold_trigger` keeps the id of that view on the interaction's body.
+_HELD_VIEW = '_hutbot_held_view_id'
+# Where `handle_action` keeps a redraw's arrival number on the interaction's body.
+_REDRAW_SEQ = '_hutbot_redraw_seq'
+
+
+def _uses_trigger(kind: str, parts: list[str], action: dict, body: dict) -> str:
+    """"open" or "push" when this interaction opens a view with its trigger, else ""."""
+    if kind == 'pick_rule' or (kind in ('rule', 'new_rule') and not _modal_view_id(body)):
+        return "open"
+    if kind in ('rename', 'open', 'export', 'import'):
+        return "push"
+    if kind == 'field':
+        # The condition mode applies at once and may be refused, which a pushed notice says.
+        return "push"
+    if kind == 'row':
+        verb = parts[2] if len(parts) > 2 else ""
+        if verb == 'add' or verb == 'menu':
+            return "push"
+    return ""
+
+
+async def _hold_trigger(app: AsyncApp, body: dict, how: str) -> None:
+    """Spend the trigger on a "Loading…" view before it expires; see `_TRIGGER_DEADLINE_SECONDS`."""
+    loading = views.notice_view("Loading…", "Checking that you may edit this channel's rules…")
+    try:
+        opener = app.client.views_open if how == "open" else app.client.views_push
+        response = await opener(trigger_id=body.get('trigger_id'), view=loading)
+    except SlackApiError as e:
+        log_error("Could not open a configuration modal:", e)
+        return
+    view_id = ((response or {}).get('view') or {}).get('id') or ""
+    if view_id:
+        body[_HELD_VIEW] = view_id
+
+
+async def _replace_held(app: AsyncApp, body: dict, view: dict) -> bool:
+    """Put `view` where `_hold_trigger` opened its placeholder; False when there is none."""
+    held = body.get(_HELD_VIEW)
+    if not held:
+        return False
+    try:
+        await app.client.views_update(view_id=held, view=view)
+    except SlackApiError as e:
+        log_error("Could not update a configuration modal:", e)
+    return True
+
+
 async def _open(app: AsyncApp, body: dict, view: dict) -> None:
+    if await _replace_held(app, body, view):
+        return
     try:
         await app.client.views_open(trigger_id=body.get('trigger_id'), view=view)
     except SlackApiError as e:
         log_error("Could not open a configuration modal:", e)
 
 
-async def _update(app: AsyncApp, body: dict, view: dict) -> None:
+async def _update(app: AsyncApp, body: dict, view: dict, guarded: bool = False) -> None:
     """Move the one open modal to another view. The only navigation there is.
 
-    No `hash`: one user drives one modal, so a hash would only buy `hash_conflict` failures.
+    Navigation sends no `hash`: one user drives one modal, so a hash would only buy
+    `hash_conflict` failures. A redraw is `guarded`: two quick changes to a select can finish
+    out of order, and the hash of the view the interaction came from is what keeps the older
+    redraw from replacing the newer one — Slack refuses it, and the newer form stays.
     """
     view_id = _modal_view_id(body)
     if not view_id:
@@ -241,9 +317,20 @@ async def _update(app: AsyncApp, body: dict, view: dict) -> None:
         # have opened a modal updated one instead, which would strip the form's buttons.
         log_error("Config UI: asked to update a modal from an interaction that has none.")
         return
+    view_hash = ((body.get('view') or {}).get('hash') or "") if guarded else ""
     try:
-        await app.client.views_update(view_id=view_id, view=view)
+        if view_hash:
+            await app.client.views_update(view_id=view_id, view=view, hash=view_hash)
+        else:
+            await app.client.views_update(view_id=view_id, view=view)
     except SlackApiError as e:
+        if view_hash and (e.response or {}).get('error') == 'hash_conflict':
+            if state._apphome_latest_redraw.get(view_id) == body.get(_REDRAW_SEQ):
+                # This is the newest interaction with the view, and an older redraw that
+                # started from the same view landed first: this one still has to show.
+                await _update(app, body, view)
+            # Otherwise a newer redraw got there first, and it is the one to keep.
+            return
         log_error("Could not update a configuration modal:", e)
 
 
@@ -255,6 +342,8 @@ async def _push(app: AsyncApp, body: dict, view: dict) -> None:
     it, which is what lets the variable reference be read without losing a half-written
     message.
     """
+    if await _replace_held(app, body, view):
+        return
     try:
         await app.client.views_push(trigger_id=body.get('trigger_id'), view=view)
     except SlackApiError as e:
@@ -323,32 +412,71 @@ def _section_view(channel_id: str, config_name: str, section: str,
 # --- writing ---------------------------------------------------------------------------
 
 async def _apply(app: AsyncApp, channel_id: str, config_name: str,
-                 changes: dict) -> tuple[bool, dict]:
+                 changes: dict, user_id: str) -> tuple[bool, dict]:
     """Overlay `changes` onto the stored rule and save the whole document.
 
     The snapshot is taken here, at apply time rather than when the form opened, so a
     concurrent edit to a field this form does not touch survives. The redacted `calendar_url`
     it carries is what `validate_config_payload` reads as "unchanged", which is why an
-    unrelated section's save cannot disturb a stored feed URL.
+    unrelated section's save cannot disturb a stored feed URL. `user_id` is who saves it, for
+    the checks that depend on the author (a `post_channel` target must be a channel they are in).
     """
-    snapshot = _configs(channel_id).get(config_name)
-    if snapshot is None:
-        return False, {'name': "That rule no longer exists."}
-    snapshot.update(changes)
-    return await webui_backend.ui_apply_config(app, channel_id, config_name, snapshot)
+    async with _write_lock(channel_id):
+        snapshot = _configs(channel_id).get(config_name)
+        if snapshot is None:
+            return False, {'name': "That rule no longer exists."}
+        stored = webui_backend.ui_stored_config(channel_id, config_name)
+        snapshot.update(changes)
+        # `expected`: a slash command or the web UI may change the rule while this one is being
+        # validated, and writing the whole snapshot back would undo that change.
+        return await webui_backend.ui_apply_config(app, channel_id, config_name, snapshot, user_id,
+                                                   expected=stored)
+
+
+def _write_lock(channel_id: str) -> asyncio.Lock:
+    """Serializes this UI's read-overlay-write saves per channel (see `state`)."""
+    return state._apphome_write_locks.setdefault(channel_id, asyncio.Lock())
 
 
 async def _apply_rows(app: AsyncApp, channel_id: str, config_name: str, kind: str,
-                      index: int, row: dict | None) -> tuple[bool, dict]:
+                      index: int, row: dict | None, user_id: str,
+                      fingerprint: str = "") -> tuple[bool, dict]:
     """Write one row of `conditions` or `buttons`; `row=None` deletes it.
 
     Indexes line up with the backend's error keys because validation reports per input row —
-    it steps over a bad row rather than compacting the list.
+    it steps over a bad row rather than compacting the list. `fingerprint` is the row the form
+    or menu was drawn for (`fields.row_fingerprint`); when the index now holds another row,
+    because someone else changed the list meanwhile, nothing is written.
     """
+    async with _write_lock(channel_id):
+        return await _apply_rows_locked(app, channel_id, config_name, kind, index, row, user_id,
+                                        fingerprint)
+
+
+async def _apply_rows_locked(app: AsyncApp, channel_id: str, config_name: str, kind: str,
+                             index: int, row: dict | None, user_id: str,
+                             fingerprint: str) -> tuple[bool, dict]:
     snapshot = _configs(channel_id).get(config_name)
     if snapshot is None:
         return False, {'name': "That rule no longer exists."}
+    stored = webui_backend.ui_stored_config(channel_id, config_name)
     rows = list(snapshot.get(kind) or [])
+    if fingerprint == fields.NEW_ROW and row is not None:
+        # Appended where the list ends now: someone else's row added meanwhile stays.
+        appended_at = len(rows)
+        rows.append(row)
+        snapshot[kind] = rows
+        ok, errors = await webui_backend.ui_apply_config(app, channel_id, config_name, snapshot,
+                                                         user_id, expected=stored)
+        # The form addresses its errors by the index it was opened with.
+        moved = f"{kind}.{appended_at}"
+        return ok, {(f"{kind}.{index}" + key[len(moved):]
+                     if key == moved or key.startswith(moved + ".") else key): message
+                    for key, message in (errors or {}).items()}
+    if fingerprint and not (0 <= index < len(rows)
+                            and fields.row_fingerprint(rows[index]) == fingerprint):
+        return False, {'name': "That row was changed by someone else since this was opened. "
+                               "Go back and open it again."}
     if row is None:
         if not 0 <= index < len(rows):
             return False, {'name': "That row is already gone."}
@@ -358,7 +486,8 @@ async def _apply_rows(app: AsyncApp, channel_id: str, config_name: str, kind: st
     else:
         rows[index] = row
     snapshot[kind] = rows
-    return await webui_backend.ui_apply_config(app, channel_id, config_name, snapshot)
+    return await webui_backend.ui_apply_config(app, channel_id, config_name, snapshot, user_id,
+                                               expected=stored)
 
 
 # --- block_actions ---------------------------------------------------------------------
@@ -373,18 +502,37 @@ async def handle_action(app: AsyncApp, body: dict, action: dict,
     channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
     user_id = (body.get('user') or {}).get('id') or ""
     kind = parts[0]
+    if kind in ('render', 'variables') and _modal_view_id(body):
+        # Numbered on arrival, before anything is awaited, so a redraw can tell whether it is
+        # the newest one for its view (see `_update`).
+        # Past the revision the view already carries, too: after a restart the counter starts
+        # over while an open form still has inputs numbered by the process before.
+        shown = fields.decode_meta((body.get('view') or {}).get('private_metadata') or "")
+        state._apphome_redraw_counter = max(state._apphome_redraw_counter,
+                                            shown.get('revision', 0)) + 1
+        body[_REDRAW_SEQ] = state._apphome_redraw_counter
+        state._apphome_latest_redraw[_modal_view_id(body)] = body[_REDRAW_SEQ]
 
-    if kind == 'channel':
-        # The picker's own value is the channel, not the view's metadata.
+    if kind == 'channel' or (kind == 'options' and parts[1:2] == ['channels']):
+        # The picker's own value is the channel, not the view's metadata — from the static
+        # select, or from the searched one a user with many channels gets.
         await refresh_home(app, user_id, str(_selected(action) or ""))
         return
     if kind == 'refresh':
         await refresh_home(app, user_id, channel_id)
         return
 
-    if not await _may_edit(app, channel_id, user_id):
+    checking = asyncio.ensure_future(_edit_refusal(app, channel_id, user_id))
+    await asyncio.wait({checking}, timeout=_TRIGGER_DEADLINE_SECONDS)
+    how = _uses_trigger(kind, parts, action, body)
+    if not checking.done() and how:
+        await _hold_trigger(app, body, how)
+    refusal = await checking
+    if refusal:
         # The action, the channel and the user are all in the line's origin already.
-        log_warning("Config UI: refused, the user is not a member of the channel.")
+        log_warning(f"Config UI: refused, {refusal}.")
+        await _replace_held(app, body, views.notice_view(
+            "Not allowed", f"You cannot edit this channel's rules: {refusal}."))
         return
 
     if kind == 'pick_rule':
@@ -424,9 +572,18 @@ async def handle_action(app: AsyncApp, body: dict, action: dict,
         # The only immediately-applied field outside a form: the condition mode, which sits in
         # a list view that has no submit button to wait for.
         if len(parts) > 1 and parts[1] == 'conditions_mode':
-            await _apply(app, channel_id, config_name,
-                         {'conditions_mode': str(_selected(action) or "")})
+            ok, errors = await _apply(app, channel_id, config_name,
+                                      {'conditions_mode': str(_selected(action) or "")}, user_id)
+            if not ok:
+                # Saved as a whole rule, so a problem elsewhere in it can refuse this change;
+                # the list would otherwise just snap back without a word.
+                await _push(app, body, views.notice_view(
+                    "Not changed", "\n".join(f"• {message}" for message in errors.values())))
+                return
             await _update(app, body, _list_view(channel_id, config_name, "conditions"))
+            # A slow check may have put a "Loading…" view on top for the notice above.
+            await _replace_held(app, body, views.notice_view(
+                "Changed", "The condition mode is saved. Use Back to return to the list."))
             await _refresh_home_if_open(app, user_id)
     elif kind == 'variables':
         # The fold is a redraw of this same view with the reference in or out of it, so
@@ -455,7 +612,7 @@ async def _toggle_enabled(app: AsyncApp, body: dict, channel_id: str, config_nam
     # `disabled_reason` rides along in the snapshot, which is what makes turning a rule the
     # bot disabled itself back on count as an explicit re-enable rather than a stale save.
     ok, errors = await _apply(app, channel_id, config_name,
-                              {'enabled': not config.get('enabled', True)})
+                              {'enabled': not config.get('enabled', True)}, user_id)
     if not ok:
         log_warning(f"Config UI: could not toggle the rule: {errors}")
     await _update(app, body, _hub(channel_id, config_name))
@@ -508,29 +665,56 @@ async def _row_action(app: AsyncApp, body: dict, target: dict, parts: list[str],
 
     if verb == 'add':
         # A new row is the one past the end; `_apply_rows` appends rather than replaces.
-        await _push(app, body, row_view(_meta(configs), channel_id, config_name, len(rows), {}))
+        await _push(app, body, row_view(_meta(configs), channel_id, config_name, len(rows), {},
+                                        fingerprint=fields.NEW_ROW))
         return
     if verb != 'menu':
         return
     choice = str(_selected(action) or "")
-    operation, _, raw_index = choice.partition(':')
+    operation, _, rest = choice.partition(':')
+    raw_index, _, fingerprint = rest.partition(':')
     if not raw_index.isdigit():
         return
     index = int(raw_index)
     if operation == 'edit':
         row = rows[index] if index < len(rows) else {}
-        await _push(app, body, row_view(_meta(configs), channel_id, config_name, index, row))
+        if fingerprint and fields.row_fingerprint(row) != fingerprint:
+            await _update(app, body, _list_view(channel_id, config_name, kind))
+            await _replace_held(app, body, views.notice_view(
+                "Changed meanwhile", "That row was changed by someone else; the list is "
+                                     "refreshed. Use Back and open it again."))
+            return
+        await _push(app, body, row_view(_meta(configs), channel_id, config_name, index, row,
+                                        fingerprint=fingerprint))
         return
     if operation == 'delete':
-        ok, errors = await _apply_rows(app, channel_id, config_name, kind, index, None)
-        if not ok:
-            # A refusal here is a cross-check the deletion broke (a delay button losing its
-            # escalation, say), so the list has to say why instead of silently not deleting.
-            await _update(app, body, views.notice_view(
-                "Not deleted", "\n".join(f"• {message}" for message in errors.values())))
+        if index >= len(rows) or (fingerprint and fields.row_fingerprint(rows[index]) != fingerprint):
+            await _push(app, body, views.notice_view(
+                "Not deleted", "That row is gone or was changed meanwhile; nothing was deleted."))
             return
-        await _update(app, body, _list_view(channel_id, config_name, kind))
-        await _refresh_home_if_open(app, user_id)
+        await _push(app, body, views.delete_row_view(
+            channel_id, config_name, kind, index, rows[index],
+            fingerprint or fields.row_fingerprint(rows[index])))
+        return
+
+
+async def _submit_delete_row(app: AsyncApp, ack, view: dict, target: dict, user_id: str) -> None:
+    """The confirmation of a row delete was accepted: delete it, and pop back onto its list."""
+    channel_id, config_name = target['channel_id'], target['config_name']
+    kind = target.get('section', "")
+    index = target.get('row')
+    if kind not in fields.LIST_SECTIONS or index is None:
+        await ack()
+        return
+    ok, errors = await _apply_rows(app, channel_id, config_name, kind, index, None, user_id,
+                                   target.get('fingerprint', ""))
+    if not ok:
+        # A refusal here is a cross-check the deletion broke (a delay button losing its
+        # escalation, say), so it has to say why instead of silently not deleting.
+        await ack(response_action="update", view=views.notice_view(
+            "Not deleted", "\n".join(f"• {message}" for message in errors.values())))
+        return
+    await _pop_to(app, ack, view, _list_view(channel_id, config_name, kind))
 
 
 def _with_variable_inserted(values: dict, pending: dict) -> dict:
@@ -549,7 +733,12 @@ def _with_variable_inserted(values: dict, pending: dict) -> dict:
             continue
         current = str(pending.get(field) or "")
         separator = "" if not current or current.endswith((" ", "\n")) else " "
-        pending[field] = f"{current}{separator}{{{{{chosen}}}}}"
+        inserted = f"{current}{separator}{{{{{chosen}}}}}"
+        if len(inserted) > views.SLACK_TEXT_INPUT_LIMIT:
+            # The form could not show the longer text and would leave the field out — losing
+            # the draft. Nothing is inserted instead.
+            continue
+        pending[field] = inserted
     return pending
 
 
@@ -565,7 +754,6 @@ async def _redraw(app: AsyncApp, body: dict, target: dict,
     `expanded` overrides the fold the view came with, which is how the toggle flips it.
     """
     channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
-    section = target.get('section', "")
     if expanded is None:
         expanded = bool(target.get('variables_expanded'))
     values = _values(body)
@@ -573,26 +761,57 @@ async def _redraw(app: AsyncApp, body: dict, target: dict,
     config = configs.get(config_name)
     if config is None:
         return
+    fields.remember_option_values(configs.keys())
+    try:
+        view = _redrawn_view(configs, config, values, target, expanded)
+    except fields.UnresolvedOption:
+        log_warning("Config UI: not redrawn, the form names a rule that is no longer there.")
+        return
+    if view is None:
+        return
+    # The arrival number, not the view's revision + 1: two redraws started from the same view
+    # would otherwise give their inputs the same ids, and Slack would keep the older input.
+    revision = body.get(_REDRAW_SEQ) or target.get('revision', 0) + 1
+    await _update(app, body, views.revised(view, revision), guarded=True)
+
+
+def _redrawn_view(configs: dict, config: dict, values: dict, target: dict,
+                  expanded: bool) -> dict | None:
+    channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
+    section = target.get('section', "")
+    fingerprint = target.get('fingerprint', "")
     if section in fields.LIST_SECTIONS:
         row = target.get('row')
         row = 0 if row is None else row
+        # A stored text too long for the form was left out of it (`views._too_long_to_edit`),
+        # and has to stay out of the redrawn one too rather than come back as an empty input.
+        def read(reader):
+            return _with_unshown_long_text(reader(values), values, channel_id, config_name,
+                                           section, row, fingerprint)
         if section == "conditions":
             view = views.condition_row_view(_meta(configs), channel_id, config_name, row,
-                                            fields.read_condition_row(values))
+                                            read(fields.read_condition_row),
+                                            fingerprint=fingerprint)
         else:
-            pending = _with_variable_inserted(values, fields.read_button_row(values))
+            pending = _with_variable_inserted(values, read(fields.read_button_row))
             view = views.button_row_view(_meta(configs), channel_id, config_name, row, pending,
-                                         variables_expanded=expanded)
+                                         variables_expanded=expanded, fingerprint=fingerprint)
     elif section in fields.SECTIONS:
         pending = {**config, **fields.read_section_values(values, section)}
         # A redraw triggered by the variable picker is the insertion: the field grows by the
         # variable that was chosen, and the redraw is what puts it on screen.
         pending = _with_variable_inserted(values, pending)
+        if fields.block_id("calendar_url") in values:
+            pending[fields.TYPED_CALENDAR_URL] = True
+        template_block = fields.block_id(fields.BLOCK_TARGET_TEMPLATE)
+        if template_block in values:
+            # Not a config field: it only decides whether the target is typed or picked.
+            pending[fields.BLOCK_TARGET_TEMPLATE] = bool(fields.read_block(values, template_block))
         view = views.section_view(_meta(configs), channel_id, config_name, section, pending,
                                   variables_expanded=expanded)
     else:
-        return
-    await _update(app, body, view)
+        return None
+    return view
 
 
 # --- view_submission -------------------------------------------------------------------
@@ -613,44 +832,147 @@ def _errors_for(view: dict, errors: dict, row_key: str = "", row_block_id: str =
                              row_key, row_block_id)
 
 
+# Slack fails a submission it has no answer to within three seconds. The checks and the write
+# behind a save usually take a fraction of that, but a cold membership cache or a rate-limited
+# lookup (both retried) can take longer — so the answer is given in time regardless.
+_ACK_DEADLINE_SECONDS = 2.5
+
+
+class _DeadlineAck:
+    """An `ack` that is sent once; what the handler acks after the deadline is kept instead."""
+
+    def __init__(self, ack):
+        self._ack = ack
+        self.sent = False
+        self.late: dict | None = None
+
+    async def __call__(self, **kwargs) -> None:
+        if self.sent:
+            self.late = kwargs
+            return
+        self.sent = True
+        await self._ack(**kwargs)
+
+
 async def handle_view_submission(app: AsyncApp, ack, body: dict) -> None:
-    """A form was saved. Acks with the errors, or with the view to land on."""
+    """A form was saved. Acks with the errors, or with the view to land on — within Slack's
+    deadline: a save still running then is answered with the same form, marked as saving, and
+    the outcome replaces it once the save has finished.
+    """
+    view_id = (body.get('view') or {}).get('id') or ""
+    if view_id and view_id in state._apphome_saves_in_flight:
+        # The form stays submittable while a slow save runs (see below); a second Save of it
+        # would apply the same change twice — an Add form, a second row.
+        submitted = body.get('view') or {}
+        await ack(response_action="errors", errors={
+            views.first_input_block(submitted): "Still saving the previous Save of this form."})
+        return
+    if view_id:
+        state._apphome_saves_in_flight.add(view_id)
+    try:
+        await _answer_view_submission(app, ack, body)
+    finally:
+        state._apphome_saves_in_flight.discard(view_id)
+
+
+async def _answer_view_submission(app: AsyncApp, ack, body: dict) -> None:
+    deadline_ack = _DeadlineAck(ack)
+    work = asyncio.ensure_future(_handle_view_submission(app, deadline_ack, body))
+    await asyncio.wait({work}, timeout=_ACK_DEADLINE_SECONDS)
+    if work.done() or deadline_ack.sent:
+        await work
+        return
+    deadline_ack.sent = True
+    submitted = body.get('view') or {}
+    await ack(response_action="update", view=views.with_status(
+        submitted, "_Saving… this takes longer than usual._"))
+    await work
+    await _show_late_outcome(app, submitted, deadline_ack.late)
+
+
+async def _show_late_outcome(app: AsyncApp, submitted: dict, late: dict | None) -> None:
+    """Replace the form marked as saving with what the save would have acked.
+
+    A refusal puts the form back, with the reasons on top: the inputs keep their ids, so Slack
+    keeps what was typed into them, and the form can be corrected and saved again.
+    """
+    late = late or {}
+    if late.get('response_action') == "errors":
+        outcome = views.with_status(submitted, "*Not saved:*\n" + "\n".join(
+            f"• {message}" for message in (late.get('errors') or {}).values()))
+    elif late.get('response_action') == "update" and late.get('view'):
+        outcome = late['view']
+    else:
+        # A plain ack would have closed the form; the view underneath is already refreshed.
+        outcome = views.notice_view("Saved", "Saved. Use Back to return.")
+    try:
+        await app.client.views_update(view_id=submitted.get('id') or "", view=outcome)
+    except SlackApiError as e:
+        log_error("Could not show the outcome of a slow save:", e)
+
+
+async def _handle_view_submission(app: AsyncApp, ack, body: dict) -> None:
     view = body.get('view') or {}
     callback_id = view.get('callback_id') or ""
     kind = callback_id.rpartition(':')[2]
     target = fields.decode_meta(view.get('private_metadata') or "")
-    channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
+    channel_id = target.get('channel_id', "")
     user_id = (body.get('user') or {}).get('id') or ""
     values = ((view.get('state') or {}).get('values')) or {}
 
-    if not await _may_edit(app, channel_id, user_id):
+    # A long rule name travels as a stand-in (`fields.option_value`); one drawn before a
+    # restart reads back through the names on record.
+    fields.remember_option_values(_configs(channel_id).keys())
+    refusal = await _edit_refusal(app, channel_id, user_id)
+    if refusal:
+        log_warning(f"Config UI: refused a save, {refusal}.")
         await ack(response_action="update",
-                  view=views.notice_view("Not allowed",
-                                         "You are no longer a member of that channel."))
+                  view=views.notice_view("Not allowed", f"This change was not saved: {refusal}."))
         return
 
-    if kind == views.VIEW_SECTION:
-        await _submit_section(app, ack, view, values, target)
-    elif kind in (views.VIEW_CONDITION_ROW, views.VIEW_BUTTON_ROW):
-        await _submit_row(app, ack, view, values, target, kind)
-    elif kind in (views.VIEW_NEW_RULE, views.VIEW_RENAME_RULE):
-        await _submit_name(app, ack, view, values, target, kind)
-    elif kind == views.VIEW_IMPORT:
-        await _submit_import(app, ack, view, values, target)
-    else:
-        await ack()
+    try:
+        await _dispatch_submission(app, ack, view, values, target, kind, user_id)
+    except fields.UnresolvedOption:
+        await ack(response_action="errors", errors={
+            views.first_input_block(view): "This form names a rule that is no longer there. "
+                                           "Close it and open it again."})
         return
     await _refresh_home_if_open(app, user_id)
 
 
-async def _submit_section(app: AsyncApp, ack, view: dict, values: dict, target: dict) -> None:
+async def _dispatch_submission(app: AsyncApp, ack, view: dict, values: dict, target: dict,
+                               kind: str, user_id: str) -> None:
+    if kind == views.VIEW_SECTION:
+        await _submit_section(app, ack, view, values, target, user_id)
+    elif kind in (views.VIEW_CONDITION_ROW, views.VIEW_BUTTON_ROW):
+        await _submit_row(app, ack, view, values, target, kind, user_id)
+    elif kind in (views.VIEW_NEW_RULE, views.VIEW_RENAME_RULE):
+        await _submit_name(app, ack, view, values, target, kind)
+    elif kind == views.VIEW_IMPORT:
+        await _submit_import(app, ack, view, values, target, user_id)
+    elif kind == views.VIEW_DELETE_ROW:
+        await _submit_delete_row(app, ack, view, target, user_id)
+    else:
+        await ack()
+
+
+async def _submit_section(app: AsyncApp, ack, view: dict, values: dict, target: dict,
+                          user_id: str) -> None:
     channel_id, config_name = target['channel_id'], target['config_name']
     section = target.get('section', "")
     if section not in fields.SECTIONS:
         await ack()
         return
+    teams_block = fields.block_id("included_teams")
+    if (fields.read_block(values, fields.block_id(fields.BLOCK_TEAM_MODE)) == fields.TEAM_MODE_ONLY
+            and teams_block in values and not fields.read_block(values, teams_block)):
+        # Stored, "only these teams" with no team is no restriction at all — the opposite of
+        # what was picked.
+        await ack(response_action="errors", errors={
+            teams_block: "Pick at least one team, or choose all teams."})
+        return
     ok, errors = await _apply(app, channel_id, config_name,
-                              fields.read_section_values(values, section))
+                              fields.read_section_values(values, section), user_id)
     if not ok:
         await ack(response_action="errors", errors=_errors_for(view, errors))
         return
@@ -660,7 +982,7 @@ async def _submit_section(app: AsyncApp, ack, view: dict, values: dict, target: 
 
 
 async def _submit_row(app: AsyncApp, ack, view: dict, values: dict, target: dict,
-                      kind: str) -> None:
+                      kind: str, user_id: str) -> None:
     channel_id, config_name = target['channel_id'], target['config_name']
     section = "conditions" if kind == views.VIEW_CONDITION_ROW else "buttons"
     index = target.get('row')
@@ -672,12 +994,32 @@ async def _submit_row(app: AsyncApp, ack, view: dict, values: dict, target: dict
     else:
         row = fields.read_button_row(values)
         landing = fields.button_row_error_block(block_ids, row.get('label', ""))
-    ok, errors = await _apply_rows(app, channel_id, config_name, section, index, row)
+    row = _with_unshown_long_text(row, values, channel_id, config_name, section, index,
+                                  target.get('fingerprint', ""))
+    ok, errors = await _apply_rows(app, channel_id, config_name, section, index, row, user_id,
+                                   target.get('fingerprint', ""))
     if not ok:
         await ack(response_action="errors",
                   errors=_errors_for(view, errors, f"{section}.{index}", landing))
         return
     await _pop_to(app, ack, view, _list_view(channel_id, config_name, section))
+
+
+def _with_unshown_long_text(row: dict, values: dict, channel_id: str, config_name: str,
+                            section: str, index: int, fingerprint: str) -> dict:
+    """`row`, with a stored text the form could not show (`views._too_long_to_edit`) put back.
+
+    A missing input otherwise reads as empty, and a row is written whole.
+    """
+    if fingerprint == fields.NEW_ROW:
+        return row
+    stored_rows = (_configs(channel_id).get(config_name) or {}).get(section) or []
+    stored = stored_rows[index] if 0 <= index < len(stored_rows) else {}
+    for field in ("value",):
+        kept = stored.get(field)
+        if fields.block_id(field) not in values and views.hidden_from_form(kept):
+            row = {**row, field: kept}
+    return row
 
 
 async def _submit_name(app: AsyncApp, ack, view: dict, values: dict, target: dict,
@@ -698,7 +1040,8 @@ async def _submit_name(app: AsyncApp, ack, view: dict, values: dict, target: dic
     await _pop_to(app, ack, view, _hub(channel_id, name))
 
 
-async def _submit_import(app: AsyncApp, ack, view: dict, values: dict, target: dict) -> None:
+async def _submit_import(app: AsyncApp, ack, view: dict, values: dict, target: dict,
+                         user_id: str) -> None:
     """Create or replace a rule from a pasted export.
 
     Unlike a section save this does *not* overlay onto the stored rule: an export carries only
@@ -726,15 +1069,18 @@ async def _submit_import(app: AsyncApp, ack, view: dict, values: dict, target: d
     settings = configexport.normalized_settings(settings)
 
     name = name or envelope_name
-    if name not in _configs(channel_id):
-        ok, message = await webui_backend.ui_create_config(app, channel_id, name)
-        if not ok:
-            await ack(response_action="errors", errors={name_block: message})
-            return
-    # The payload itself, not the snapshot: `ui_apply_config` validates from a full
-    # `DEFAULT_CONFIG`, so a setting the export omits is reset rather than kept.
-    ok, errors = await webui_backend.ui_apply_config(app, channel_id, name, settings)
+    # The payload itself, not the snapshot: validation starts from a full `DEFAULT_CONFIG`, so
+    # a setting the export omits is reset rather than kept. A new rule is created from it in
+    # one write, so it never runs with the defaults first.
+    if name in _configs(channel_id):
+        ok, errors = await webui_backend.ui_apply_config(app, channel_id, name, settings, user_id)
+    else:
+        ok, errors = await webui_backend.ui_create_config_from(app, channel_id, name, settings,
+                                                              user_id)
     if not ok:
+        if set(errors) == {'name'}:
+            await ack(response_action="errors", errors={name_block: errors['name']})
+            return
         # Every error here is about a setting no block of this form shows, so they all fold
         # onto the paste field — which is where the offending text actually is.
         await ack(response_action="errors",
@@ -753,18 +1099,84 @@ async def handle_options(app: AsyncApp, ack, body: dict) -> None:
     if len(parts) < 2 or parts[0] != 'options':
         await ack(options=[])
         return
+    # One deadline for the whole answer, the check of who asks included (see below).
+    deadline = time.monotonic() + _OPTIONS_DEADLINE_SECONDS
+    # Team names and the OpsGenie schedules are instance-wide data, for the same people the
+    # forms that ask for them are for. A check still running at the deadline goes on (it fills
+    # the account cache for the next keystroke), but this request gets nothing.
+    checking = asyncio.ensure_future(
+        access.command_refusal(app, (body.get('user') or {}).get('id') or ""))
+    try:
+        refusal = await asyncio.wait_for(asyncio.shield(checking), _OPTIONS_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        await ack(options=[])
+        return
+    if refusal:
+        log_warning(f"Config UI: refused the options, {refusal}.")
+        await ack(options=[])
+        return
     if parts[1] == 'teams':
         await _ack_options(ack, webui_backend.ui_meta()['teams'], query)
         return
+    if parts[1] == 'channels':
+        await _ack_channel_options(app, ack, (body.get('user') or {}).get('id') or "", query,
+                                   max(0.0, deadline - time.monotonic()))
+        return
     if parts[1] == 'opsgenie_schedule_name':
-        names, error = await opsgenie.list_schedule_names(opsgenie.load_opsgenie_tokens().api)
-        if error:
-            # An empty list is all Slack accepts here; the reason belongs in the log, where
-            # an operator sees it, rather than dressed up as a schedule nobody can pick.
-            log_warning(f"Config UI: could not list the OpsGenie schedules: {error}")
-        await _ack_options(ack, names, query)
+        await _ack_options(ack, await _schedule_names(max(0.0, deadline - time.monotonic())),
+                           query)
         return
     await ack(options=[])
+
+
+# Slack gives up on an options request it has no answer to within three seconds, and every
+# keystroke in the typeahead is one. The schedules are read once per TTL, and a read that takes
+# longer than the deadline goes on in the background while the request gets what is known.
+_OPTIONS_DEADLINE_SECONDS = 2.5
+_SCHEDULE_NAMES_TTL = 300.0
+
+
+async def _schedule_names(budget: float = _OPTIONS_DEADLINE_SECONDS) -> list[str]:
+    cached = state._opsgenie_schedule_names
+    if cached and time.monotonic() - cached[0] < _SCHEDULE_NAMES_TTL:
+        return cached[1]
+    refresh = state._opsgenie_schedule_refresh
+    if refresh is None or refresh.done():
+        refresh = state._opsgenie_schedule_refresh = asyncio.ensure_future(_read_schedule_names())
+    try:
+        return await asyncio.wait_for(asyncio.shield(refresh), budget)
+    except asyncio.TimeoutError:
+        log_warning("Config UI: the OpsGenie schedules are still loading; offering what is known.")
+        return cached[1] if cached else []
+
+
+async def _read_schedule_names() -> list[str]:
+    names, error = await opsgenie.list_schedule_names(opsgenie.load_opsgenie_tokens().api)
+    if error:
+        # An empty list is all Slack accepts here; the reason belongs in the log, where an
+        # operator sees it, rather than dressed up as a schedule nobody can pick. Not cached, so
+        # the next request tries again.
+        log_warning(f"Config UI: could not list the OpsGenie schedules: {error}")
+        cached = state._opsgenie_schedule_names
+        return cached[1] if cached else []
+    state._opsgenie_schedule_names = (time.monotonic(), names)
+    return names
+
+
+async def _ack_channel_options(app: AsyncApp, ack, user_id: str, query: str,
+                               budget: float) -> None:
+    """The Home tab's searched channel picker: the asker's own configurable channels."""
+    async def listed():
+        user = await slackcache.get_user_by_id(app, user_id)
+        return await webui_backend.list_user_config_channels(app, user) if user else []
+    try:
+        channels = await asyncio.wait_for(listed(), budget)
+    except asyncio.TimeoutError:
+        channels = []
+    matched = [channel for channel in channels if query in channel['name'].casefold()]
+    await ack(options=[{"text": {"type": "plain_text", "text": f"#{channel['name']}"[:75]},
+                        "value": channel['id']}
+                       for channel in matched[:views.SLACK_OPTION_LIMIT]])
 
 
 async def _ack_options(ack, values, query: str) -> None:

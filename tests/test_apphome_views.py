@@ -720,3 +720,134 @@ def test_the_schedule_stays_typeable_on_an_instance_with_no_credentials():
     element = [block["element"] for block in view["blocks"]
                if block.get("block_id") == block_id("opsgenie_schedule_name")][0]
     assert element["type"] == "plain_text_input"
+
+
+def test_a_post_channel_target_cannot_be_a_variable():
+    # The backend refuses `{{…}}` there, so the form does not offer it — and a stored one from
+    # before that rule shows as an empty channel select instead of an id Slack rejects.
+    view = views.section_view(_meta(), "C1", "default", "message",
+                              {**DEFAULT_CONFIG, "action": ACTION_POST_CHANNEL,
+                               "action_target": "{{opsgenie_current_user}}"})
+    assert fields.block_id(fields.BLOCK_TARGET_TEMPLATE) not in views.view_block_ids(view)
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("action_target")][0]
+    assert element["type"] == "conversations_select"
+    assert "initial_conversation" not in element
+
+
+def test_the_refused_home_tab_names_the_reason_and_nothing_else():
+    view = views.refused_home_view(_meta(), "guest accounts cannot run commands")
+    assert view["type"] == "home"
+    assert "guest accounts cannot run commands" in json.dumps(view)
+
+
+def test_a_config_button_keeps_its_rules_in_the_order_they_run():
+    # The options are sorted, the selection must not be: the rules run in the stored order.
+    meta = {**_meta(), "config_names": ["backup", "oncall"]}
+    view = views.button_row_view(meta, "C1", "default", 0,
+                                 {"label": "Escalate", "action": "config", "value": "oncall, backup"})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("value")][0]
+    assert [option["value"] for option in element["initial_options"]] == ["oncall", "backup"]
+
+
+def test_a_rule_name_too_long_for_an_option_value_round_trips_through_a_stand_in():
+    long_name = "r" * 200
+    meta = {**_meta(), "config_names": ["oncall", long_name]}
+    view = views.button_row_view(meta, "C1", "default", 0,
+                                 {"label": "Escalate", "action": "config", "value": long_name})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("value")][0]
+    assert all(len(option["value"]) <= 150 for option in element["options"])
+    chosen = [option["value"] for option in element["initial_options"]]
+    submitted = {block_id("value"): {"a": {"type": "multi_static_select",
+                                           "selected_options": [{"value": v} for v in chosen]}}}
+    assert fields.read_button_row(submitted)["value"] == long_name
+
+
+def test_rules_already_chosen_stay_chosen_past_the_option_cap():
+    names = [f"r{i:03}" for i in range(150)]
+    meta = {**_meta(), "config_names": names}
+    view = views.button_row_view(meta, "C1", "default", 0,
+                                 {"label": "Escalate", "action": "config", "value": "r000, r120"})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("value")][0]
+    assert len(element["options"]) <= views.SLACK_OPTION_LIMIT
+    assert [option["value"] for option in element["initial_options"]] == ["r000", "r120"]
+
+
+def test_a_row_menu_asks_nothing_before_edit():
+    # Slack puts an overflow's confirm in front of every option, Edit included.
+    config = {**DEFAULT_CONFIG, "conditions": [{"variable": "message", "operator": "contains",
+                                                "value": "x", "case_sensitive": False}]}
+    view = views.conditions_view(_meta(), "C1", "default", config)
+    assert all("confirm" not in (block.get("accessory") or {}) for block in view["blocks"])
+
+
+@pytest.mark.parametrize("action,stored,element_type,initial", [
+    (ACTION_POST_CHANNEL, "<#C99999|alerts>", "conversations_select", ("initial_conversation", "C99999")),
+    (ACTION_DM_USER, "<@U77777>", "users_select", ("initial_user", "U77777")),
+    (ACTION_DM_USER, "@alice", "plain_text_input", ("initial_value", "@alice")),
+])
+def test_a_target_stored_by_a_slash_command_shows_in_the_form(action, stored, element_type, initial):
+    view = views.section_view(_meta(), "C1", "default", "message",
+                              {**DEFAULT_CONFIG, "action": action, "action_target": stored})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("action_target")][0]
+    assert element["type"] == element_type
+    assert element[initial[0]] == initial[1]
+
+
+def test_a_builtin_calendar_no_longer_offered_stays_selected_and_says_so():
+    meta = {**_meta(), "calendars": [{"name": "hotline", "title": "Hotline"}]}
+    view = views.section_view(meta, "C1", "default", "calendar",
+                              {**DEFAULT_CONFIG, "calendar_builtin": "retired"})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("calendar_builtin")][0]
+    assert element["initial_option"]["value"] == "retired"
+    assert "not available" in element["initial_option"]["text"]["text"]
+
+
+@pytest.mark.parametrize("value", ["0", "2026"])
+def test_a_delay_out_of_range_starts_the_number_input_empty(value):
+    view = views.button_row_view(_meta(), "C1", "default", 0,
+                                 {"label": "Later", "action": "delay", "value": value})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("value")][0]
+    assert "initial_value" not in element
+
+
+def test_the_hub_names_the_feeds_host_from_an_already_shortened_snapshot():
+    view = views.hub_view(_meta(), "C1", "default",
+                          {**DEFAULT_CONFIG, "calendar_builtin": "", "calendar_url": "cal.example.com/…"})
+    text = json.dumps(view, ensure_ascii=False)
+    assert "Feed at cal.example.com/…" in text
+    assert "unprintable" not in text
+
+
+def test_a_long_rule_name_keeps_the_delete_confirmation_within_slacks_limit():
+    name = "r" * 350
+    view = views.hub_view(_meta(), "C1", name, dict(DEFAULT_CONFIG))
+    confirms = [element["confirm"] for block in view["blocks"]
+                for element in [block.get("accessory") or {}, *(block.get("elements") or [])]
+                if isinstance(element, dict) and "confirm" in element]
+    assert confirms
+    assert all(len(confirm["text"]["text"]) <= 300 for confirm in confirms)
+
+
+def test_a_select_stays_within_slacks_option_limit_and_keeps_its_choice():
+    calendars = [{"name": f"cal{i:03}", "title": f"Calendar {i}"} for i in range(120)]
+    meta = {**_meta(), "calendars": calendars}
+    view = views.section_view(meta, "C1", "default", "calendar",
+                              {**DEFAULT_CONFIG, "calendar_builtin": "cal110"})
+    element = [block["element"] for block in view["blocks"]
+               if block.get("block_id") == block_id("calendar_builtin")][0]
+    assert len(element["options"]) <= views.SLACK_OPTION_LIMIT
+    assert element["initial_option"]["value"] == "cal110"
+
+
+def test_a_reply_message_too_long_for_slack_is_shown_as_a_note_and_left_out_of_the_form():
+    view = views.section_view(_meta(), "C1", "default", "message",
+                              {**DEFAULT_CONFIG, "reply_message": "x" * 3500})
+    assert block_id("reply_message") not in views.view_block_ids(view)
+    assert "3500 characters" in json.dumps(view)

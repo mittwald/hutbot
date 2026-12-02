@@ -470,6 +470,13 @@ async def test_a_private_channel_the_bot_is_in_is_configurable():
 
 
 @pytest.mark.asyncio
+async def test_a_legacy_private_channel_reported_as_a_group_is_configurable():
+    # Private channels from before Slack merged the two kinds come back as `is_group`.
+    app = _info_app(_channel_info("old-private", is_private=True, is_channel=False, is_group=True))
+    assert await hutbot.slackcache.is_configurable_channel(app, "G0OLDPRIV") is True
+
+
+@pytest.mark.asyncio
 async def test_a_group_dm_is_not_configurable_even_though_slack_calls_it_a_channel():
     # The trap: Slack reports `is_channel` for a group DM as well as `is_mpim`, so testing
     # for the absence of `is_channel` would let one through.

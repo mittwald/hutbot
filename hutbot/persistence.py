@@ -147,16 +147,17 @@ async def load_configuration(app: AsyncApp) -> None:
 
 
 async def save_configuration() -> None:
-    """Write every conversation that has at least one rule.
+    """Write every conversation that has a rule, and every other one that may get one.
 
     `slackcache.get_channel_by_id` adds an empty entry for any conversation the bot sees a
-    message in — every DM, every group DM — and that entry carries no information: it is
-    created again on the next message, and `ui_create_config` makes its own with `setdefault`.
-    Persisting them grew the file by a key per conversation forever and put DMs in both UIs'
-    channel pickers.
+    message in — every DM included — and a DM's entry carries no information: it is created
+    again on the next message, and both UIs leave DMs out anyway. Persisting those grew the
+    file by a key per person forever, so an empty one is dropped. An empty channel is kept:
+    the entries are what both UIs list, and a channel nobody has configured yet would
+    otherwise drop out of the pickers at every restart until someone wrote in it again.
     """
     configured = {channel_id: configs for channel_id, configs in state.channel_config.items()
-                  if configs}
+                  if configs or not str(channel_id).startswith('D')}
     await fileutil.write_json_file(constants.CONFIG_FILE_NAME, configured, "Saving the configuration")
 
 
