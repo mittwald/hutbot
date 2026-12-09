@@ -2294,3 +2294,16 @@ async def test_nested_row_save_refreshes_both_list_and_root_summary():
     updates = [call.kwargs for call in app.client.views_update.await_args_list]
     assert [update["view_id"] for update in updates] == ["VLIST", "VHUB"]
     assert updates[-1]["view"]["title"]["text"] == "Rule"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,expected_errors", [("not_found", 0), ("internal_error", 1)])
+async def test_nested_save_refreshes_hub_even_if_list_refresh_fails(error, expected_errors):
+    app = _app()
+    _seed()
+    app.client.views_update.side_effect = [SlackApiError("list refresh failed", {"error": error}), {}]
+    form = {"previous_view_id": "VLIST", "root_view_id": "VHUB"}
+    with patch.object(handlers, "log_error") as logged:
+        await handlers._pop_to(app, AsyncMock(), form, handlers._list_view(CHANNEL, "default", "conditions"))
+    assert [call.kwargs["view_id"] for call in app.client.views_update.await_args_list] == ["VLIST", "VHUB"]
+    assert logged.call_count == expected_errors

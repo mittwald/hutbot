@@ -390,17 +390,21 @@ async def _pop_to(app: AsyncApp, ack, view: dict, landing: dict) -> None:
         await ack(response_action="update", view=landing)
         return
     await ack()
+    await _refresh_saved_view(app, parent_id, landing)
+    root_id = view.get('root_view_id')
+    if root_id and root_id != parent_id and landing.get('callback_id', '').endswith(':' + views.VIEW_LIST):
+        target = fields.decode_meta(landing['private_metadata'])
+        await _refresh_saved_view(app, root_id, _hub(target['channel_id'], target['config_name']))
+
+
+async def _refresh_saved_view(app: AsyncApp, view_id: str, view: dict) -> None:
     try:
-        await app.client.views_update(view_id=parent_id, view=landing)
-        root_id = view.get('root_view_id')
-        if root_id and root_id != parent_id and landing.get('callback_id', '').endswith(':' + views.VIEW_LIST):
-            target = fields.decode_meta(landing['private_metadata'])
-            await app.client.views_update(view_id=root_id,
-                                          view=_hub(target['channel_id'], target['config_name']))
+        await app.client.views_update(view_id=view_id, view=view)
     except SlackApiError as e:
-        # The form is already closed and the write is already done; all that is lost is the
-        # refreshed summary underneath, which the next open rebuilds anyway.
-        log_error("Could not refresh the view under a saved form:", e)
+        # Slack pops immediately on ack. The user can close this view before its refresh
+        # arrives, while another view underneath still needs the saved summary.
+        if (e.response or {}).get('error') != 'not_found':
+            log_error("Could not refresh the view under a saved form:", e)
 
 
 def _hub(channel_id: str, config_name: str, configs: dict | None = None) -> dict:
