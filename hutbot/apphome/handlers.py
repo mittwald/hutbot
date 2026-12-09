@@ -127,8 +127,35 @@ def _target(body: dict, action: dict) -> dict:
     return from_view
 
 
-def _values(body: dict) -> dict:
-    return ((body.get('view') or {}).get('state') or {}).get('values') or {}
+def _input_ids(view: dict) -> dict:
+    """Map logical fields to the input blocks in the currently displayed iteration."""
+    return {fields.block_id(fields.field_of(block['block_id'])): block['block_id']
+            for block in view.get('blocks') or []
+            if block.get('type') == 'input' and fields.field_of(block.get('block_id', ''))}
+
+
+def _values(view: dict, action: dict | None = None) -> dict:
+    raw = (view.get('state') or {}).get('values') or {}
+    if 'blocks' not in view:
+        revision = fields.decode_meta(view.get('private_metadata', ''))['revision']
+        suffix = f":r{revision}"
+        if any(key.endswith(suffix) for key in raw):
+            return {key.removesuffix(suffix): entry for key, entry in raw.items()
+                    if key.endswith(suffix)}
+        return raw
+    values = {}
+    for block in view['blocks']:
+        field = fields.field_of(block.get('block_id', ''))
+        if block.get('type') != 'input' or not field:
+            continue
+        physical = block['block_id']
+        action_id = block['element']['action_id']
+        payload = raw.get(physical, {}).get(action_id)
+        if action and action.get('block_id') == physical and action.get('action_id') == action_id:
+            payload = action
+        if payload is not None:
+            values[fields.block_id(field)] = {action_id: payload}
+    return values
 
 
 def _modal_view_id(body: dict) -> str:
@@ -365,6 +392,11 @@ async def _pop_to(app: AsyncApp, ack, view: dict, landing: dict) -> None:
     await ack()
     try:
         await app.client.views_update(view_id=parent_id, view=landing)
+        root_id = view.get('root_view_id')
+        if root_id and root_id != parent_id and landing.get('callback_id', '').endswith(':' + views.VIEW_LIST):
+            target = fields.decode_meta(landing['private_metadata'])
+            await app.client.views_update(view_id=root_id,
+                                          view=_hub(target['channel_id'], target['config_name']))
     except SlackApiError as e:
         # The form is already closed and the write is already done; all that is lost is the
         # refreshed summary underneath, which the next open rebuilds anyway.
@@ -590,7 +622,7 @@ async def handle_action(app: AsyncApp, body: dict, action: dict,
         # everything typed into the form survives being read.
         await _redraw(app, body, target, expanded=not target.get('variables_expanded'))
     elif kind == 'render':
-        await _redraw(app, body, target)
+        await _redraw(app, body, target, action=action)
 
 
 async def _open_or_update(app: AsyncApp, body: dict, view: dict) -> None:
@@ -743,7 +775,7 @@ def _with_variable_inserted(values: dict, pending: dict) -> dict:
 
 
 async def _redraw(app: AsyncApp, body: dict, target: dict,
-                  expanded: bool | None = None) -> None:
+                  expanded: bool | None = None, action: dict | None = None) -> None:
     """Rebuild a form from what is on screen.
 
     Three things ask for this: a value that decides which other fields the form shows, a
@@ -756,14 +788,15 @@ async def _redraw(app: AsyncApp, body: dict, target: dict,
     channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
     if expanded is None:
         expanded = bool(target.get('variables_expanded'))
-    values = _values(body)
+    values = _values(body.get('view') or {}, action)
     configs = _configs(channel_id)
     config = configs.get(config_name)
     if config is None:
         return
     fields.remember_option_values(configs.keys())
     try:
-        view = _redrawn_view(configs, config, values, target, expanded)
+        changed = _parts(action['action_id'])[1:2] if action else []
+        view = _redrawn_view(configs, config, values, target, expanded, changed == ['escalation_kind'])
     except fields.UnresolvedOption:
         log_warning("Config UI: not redrawn, the form names a rule that is no longer there.")
         return
@@ -776,7 +809,7 @@ async def _redraw(app: AsyncApp, body: dict, target: dict,
 
 
 def _redrawn_view(configs: dict, config: dict, values: dict, target: dict,
-                  expanded: bool) -> dict | None:
+                  expanded: bool, escalation_kind_changed: bool = False) -> dict | None:
     channel_id, config_name = target.get('channel_id', ""), target.get('config_name', "")
     section = target.get('section', "")
     fingerprint = target.get('fingerprint', "")
@@ -798,6 +831,14 @@ def _redrawn_view(configs: dict, config: dict, values: dict, target: dict,
                                          variables_expanded=expanded, fingerprint=fingerprint)
     elif section in fields.SECTIONS:
         pending = {**config, **fields.read_section_values(values, section)}
+        if escalation_kind_changed:
+            # Button labels and rule names occupy different namespaces.
+            previous = values.get(fields.block_id("escalation_target"), {})
+            target_type = next((entry.get("type") for entry in previous.values()), None)
+            expected = ("multi_static_select" if pending["escalation_kind"] == "config"
+                        else "static_select")
+            if target_type != expected:
+                pending["escalation_target"] = ""
         # A redraw triggered by the variable picker is the insertion: the field grows by the
         # variable that was chosen, and the redraw is what puts it on screen.
         pending = _with_variable_inserted(values, pending)
@@ -823,13 +864,15 @@ def _submitted_block_ids(view: dict) -> list[str]:
     input blocks, Slack always sends them with a submission, and they arrive in block order —
     so the first of them is the block a leftover error is folded onto.
     """
-    return list(((view.get('state') or {}).get('values')) or {})
+    return list(_values(view))
 
 
 def _errors_for(view: dict, errors: dict, row_key: str = "", row_block_id: str = "") -> dict:
     block_ids = _submitted_block_ids(view)
-    return fields.map_errors(errors, block_ids, block_ids[0] if block_ids else "",
-                             row_key, row_block_id)
+    mapped = fields.map_errors(errors, block_ids, block_ids[0] if block_ids else "",
+                               row_key, row_block_id)
+    physical = _input_ids(view)
+    return {physical.get(key, key): message for key, message in mapped.items()}
 
 
 # Slack fails a submission it has no answer to within three seconds. The checks and the write
@@ -918,7 +961,7 @@ async def _handle_view_submission(app: AsyncApp, ack, body: dict) -> None:
     target = fields.decode_meta(view.get('private_metadata') or "")
     channel_id = target.get('channel_id', "")
     user_id = (body.get('user') or {}).get('id') or ""
-    values = ((view.get('state') or {}).get('values')) or {}
+    values = _values(view)
 
     # A long rule name travels as a stand-in (`fields.option_value`); one drawn before a
     # restart reads back through the names on record.

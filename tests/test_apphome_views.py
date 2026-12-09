@@ -851,3 +851,8 @@ def test_a_reply_message_too_long_for_slack_is_shown_as_a_note_and_left_out_of_t
                               {**DEFAULT_CONFIG, "reply_message": "x" * 3500})
     assert block_id("reply_message") not in views.view_block_ids(view)
     assert "3500 characters" in json.dumps(view)
+
+
+def test_filter_summary_preserves_pattern_and_team_case():
+    summary = views._section_summary("filters", {"pattern": "^QA-E2E$", "included_teams": ["Backend Core Team"]})
+    assert summary == "Pattern `^QA-E2E$`, only Backend Core Team"

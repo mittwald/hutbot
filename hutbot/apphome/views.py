@@ -587,7 +587,8 @@ def _section_summary(section: str, config: dict) -> str:
             parts.append("only " + ", ".join(config['included_teams']))
         if config.get('excluded_teams'):
             parts.append("except " + ", ".join(config['excluded_teams']))
-        return ", ".join(parts).capitalize() if parts else "No filters: every message counts."
+        summary = ", ".join(parts)
+        return summary[:1].upper() + summary[1:] if summary else "No filters: every message counts."
     if section == "calendar":
         if config.get('calendar_builtin'):
             return f"Built-in calendar `{config['calendar_builtin']}`"
@@ -1199,18 +1200,15 @@ def _row_meta(fingerprint: str) -> dict | None:
 
 
 def revised(view: dict, revision: int) -> dict:
-    """`view`, with every input's `action_id` made new for this redraw.
+    """Give each input a fresh block and action ID so Slack initializes its new value.
 
-    Slack keeps what was typed into an input across `views.update` whenever the block and the
-    action id stay the same, and then ignores the `initial_value` the redraw sends — so an
-    inserted variable, or a target switched from a user to a channel, would never show. A redraw
-    rebuilds every input from the view's own state anyway, so all of them get a fresh identity;
-    `fields.read_block` reads a block whatever its action id is. The counter is kept in the
-    view's metadata, so the next redraw moves on from it.
+    Reusing the block ID can keep the old widget mounted even if its action ID changes.
+    The client then displays one value and submits another, or flags a filled input as empty.
     """
     for block in view.get('blocks') or []:
         element = block.get('element') if block.get('type') == 'input' else None
         if isinstance(element, dict) and element.get('action_id'):
+            block['block_id'] = f"{block['block_id']}:r{revision}"
             element['action_id'] = f"{element['action_id']}:r{revision}"
     meta = json.loads(view.get('private_metadata') or "{}")
     meta["r"] = revision

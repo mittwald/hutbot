@@ -353,7 +353,7 @@ async def test_the_calendar_form_shows_the_feed_shortened_once_and_saves_it_unch
                                              value=fields.encode_meta(CHANNEL, "default")))
     view = app.client.views_push.await_args.kwargs["view"]
     shown = [block["element"] for block in view["blocks"]
-             if block.get("block_id") == block_id("calendar_url")][0]["initial_value"]
+             if fields.field_of(block.get("block_id", "")) == "calendar_url"][0]["initial_value"]
     assert shown == "cal.example.com/…"
 
     ack = AsyncMock()
@@ -663,7 +663,7 @@ async def test_changing_the_trigger_redraws_the_form_without_saving():
                        values=_element("trigger", _option(TRIGGER_CRON))),
             _action("hutbot_cfg:render:trigger"))
     view = app.client.views_update.await_args.kwargs["view"]
-    assert block_id("cron") in views.view_block_ids(view)
+    assert "cron" in [fields.field_of(key) for key in views.view_block_ids(view)]
     assert configs["default"]["trigger"] == TRIGGER_MESSAGE
 
 
@@ -996,8 +996,9 @@ async def test_a_saved_escalation_pops_back_onto_the_buttons_it_cross_checks_wit
             fields.encode_meta(CHANNEL, "default", "escalation"),
             callback_id=views.VIEW_SECTION, values=values, parent="VBUTTONS"))
     assert configs["default"]["escalation_timeout"] == 900
-    assert app.client.views_update.await_args.kwargs["view_id"] == "VBUTTONS"
-    assert app.client.views_update.await_args.kwargs["view"]["title"]["text"] == "Buttons"
+    parent = app.client.views_update.await_args_list[0].kwargs
+    assert parent["view_id"] == "VBUTTONS"
+    assert parent["view"]["title"]["text"] == "Buttons"
 
 
 @pytest.mark.asyncio
@@ -1050,8 +1051,9 @@ async def test_a_saved_row_pops_back_onto_its_list():
             parent="VCONDITIONS"))
     assert len(configs["default"]["conditions"]) == 1
     assert ack.await_args.kwargs == {}
-    assert app.client.views_update.await_args.kwargs["view_id"] == "VCONDITIONS"
-    assert app.client.views_update.await_args.kwargs["view"]["title"]["text"] == "Conditions"
+    parent = app.client.views_update.await_args_list[0].kwargs
+    assert parent["view_id"] == "VCONDITIONS"
+    assert parent["view"]["title"]["text"] == "Conditions"
 
 
 
@@ -1186,7 +1188,7 @@ async def test_choosing_a_variable_appends_it_to_the_field_without_saving():
             _action("hutbot_cfg:render:reply_message:pick"))
     view = app.client.views_update.await_args.kwargs["view"]
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("reply_message")][0]
+               if fields.field_of(block.get("block_id", "")) == "reply_message"][0]
     assert element["initial_value"] == "Anybody? {{calendar_summary}}"
     # A redraw is not a write.
     assert configs["default"]["reply_message"] == DEFAULT_CONFIG["reply_message"]
@@ -1205,7 +1207,7 @@ async def test_choosing_a_variable_into_an_empty_field_adds_no_leading_space():
             _action("hutbot_cfg:render:reply_message:pick"))
     view = app.client.views_update.await_args.kwargs["view"]
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("reply_message")][0]
+               if fields.field_of(block.get("block_id", "")) == "reply_message"][0]
     assert element["initial_value"] == "{{message}}"
 
 
@@ -1221,7 +1223,7 @@ async def test_a_redraw_that_is_not_an_insertion_leaves_the_text_alone():
             _action("hutbot_cfg:render:action"))
     view = app.client.views_update.await_args.kwargs["view"]
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("reply_message")][0]
+               if fields.field_of(block.get("block_id", "")) == "reply_message"][0]
     assert element["initial_value"] == "Anybody?"
 
 
@@ -1239,7 +1241,7 @@ async def test_a_variable_can_be_added_to_an_acknowledgement_text():
             _action("hutbot_cfg:render:value:pick"))
     view = app.client.views_update.await_args.kwargs["view"]
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("value")][0]
+               if fields.field_of(block.get("block_id", "")) == "value"][0]
     assert element["initial_value"] == "Thanks {{press_user}}"
 
 
@@ -1258,7 +1260,7 @@ async def test_unfolding_the_reference_keeps_what_was_typed_and_costs_no_depth()
     app.client.views_push.assert_not_awaited()
     view = app.client.views_update.await_args.kwargs["view"]
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("reply_message")][0]
+               if fields.field_of(block.get("block_id", "")) == "reply_message"][0]
     assert element["initial_value"] == "Half-written…"
     assert "Every variable" in json.dumps(view)
     # A redraw is not a write.
@@ -1311,7 +1313,7 @@ async def test_an_acknowledgement_text_can_unfold_the_reference_at_full_depth():
     view = app.client.views_update.await_args.kwargs["view"]
     assert "Every variable" in json.dumps(view)
     element = [block["element"] for block in view["blocks"]
-               if block.get("block_id") == block_id("value")][0]
+               if fields.field_of(block.get("block_id", "")) == "value"][0]
     assert element["initial_value"] == "Thanks"
 
 
@@ -1580,7 +1582,7 @@ def _redrawn(app):
 
 def _target_element(view):
     return [block["element"] for block in view["blocks"]
-            if block.get("block_id") == block_id("action_target")][0]
+            if fields.field_of(block.get("block_id", "")) == "action_target"][0]
 
 
 @pytest.mark.asyncio
@@ -1914,7 +1916,7 @@ async def test_a_redraw_gives_back_a_calendar_url_just_typed_in_full():
             app, _body(fields.encode_meta(CHANNEL, "default", "calendar"), values=values),
             _action("hutbot_cfg:render:calendar_builtin"))
     element = [block["element"] for block in _redrawn(app)["blocks"]
-               if block.get("block_id") == block_id("calendar_url")][0]
+               if fields.field_of(block.get("block_id", "")) == "calendar_url"][0]
     assert element["initial_value"] == typed
 
 
@@ -2021,7 +2023,7 @@ async def test_two_quick_redraws_from_one_view_end_on_the_newer_selection():
 
     last = landed[-1]
     trigger = [block["element"] for block in last["blocks"]
-               if block.get("block_id") == block_id("trigger")][0]
+               if fields.field_of(block.get("block_id", "")) == "trigger"][0]
     assert trigger["initial_option"]["value"] == "manual"
 
 
@@ -2155,7 +2157,7 @@ async def test_a_redrawn_row_form_still_leaves_out_a_text_too_long_to_show():
     with _slack():
         await handlers.handle_action(app, _body(row_form["private_metadata"], values=values),
                                      _action("hutbot_cfg:variables"))
-    assert block_id("value") not in views.view_block_ids(_redrawn(app))
+    assert "value" not in [fields.field_of(key) for key in views.view_block_ids(_redrawn(app))]
 
 
 @pytest.mark.asyncio
@@ -2200,7 +2202,7 @@ async def test_a_variable_that_would_overflow_the_field_is_not_inserted_and_the_
             app, _body(fields.encode_meta(CHANNEL, "default", "message"), values=values),
             _action("hutbot_cfg:render:reply_message:pick"))
     element = [block["element"] for block in _redrawn(app)["blocks"]
-               if block.get("block_id") == block_id("reply_message")][0]
+               if fields.field_of(block.get("block_id", "")) == "reply_message"][0]
     assert element["initial_value"] == draft
 
 
@@ -2219,3 +2221,76 @@ async def test_a_button_running_more_rules_than_a_select_shows_keeps_them_on_sav
         {"label": "All", "action": "config", "value": ""}, {}, CHANNEL, "default", "buttons", 0,
         fields.decode_meta(row_form["private_metadata"])["fingerprint"])
     assert row["value"] == stored["value"]
+
+
+@pytest.mark.asyncio
+async def test_redrawn_trigger_saves_current_inputs_and_maps_errors_to_visible_blocks():
+    app = _app()
+    configs = _seed()
+    with _slack():
+        await handlers.handle_action(app, _body(fields.encode_meta(CHANNEL, "default", "trigger"),
+                                               values=_element("trigger", _option("cron"))),
+                                    _action("hutbot_cfg:render:trigger"))
+        form = _redrawn(app)
+        inputs = {fields.field_of(b["block_id"]): b for b in form["blocks"] if b["type"] == "input"}
+        assert inputs["trigger"]["block_id"] != block_id("trigger")
+        values = {**_element("trigger", _option("message")), **_element("wait_time", _plain("3"))}
+        for field, payload in [("trigger", _option("cron")), ("cron", _plain("invalid"))]:
+            block = inputs[field]
+            values[block["block_id"]] = {block["element"]["action_id"]: payload}
+        body = _body(form["private_metadata"], values=values, callback_id=views.VIEW_SECTION)
+        body["view"]["blocks"] = form["blocks"]
+        ack = AsyncMock()
+        await handlers.handle_view_submission(app, ack, body)
+        assert inputs["cron"]["block_id"] in ack.await_args.kwargs["errors"]
+        values[inputs["cron"]["block_id"]][inputs["cron"]["element"]["action_id"]] = _plain("7 5 * * 2")
+        await handlers.handle_view_submission(app, AsyncMock(), body)
+    assert configs["default"]["trigger"] == "cron"
+    assert configs["default"]["cron"] == "7 5 * * 2"
+    assert configs["default"]["wait_time"] == DEFAULT_CONFIG["wait_time"]
+
+
+@pytest.mark.asyncio
+async def test_switching_escalation_kind_drops_the_old_button_target():
+    app = _app()
+    configs = _seed()
+    configs["default"].update(escalation_kind="button", escalation_target="Ack", escalation_timeout=60)
+    values = {**_element("escalation_kind", _option("config")),
+              **_element("escalation_target", _option("Ack"))}
+    with _slack():
+        await handlers.handle_action(app, _body(fields.encode_meta(CHANNEL, "default", "escalation"),
+                                               values=values),
+                                     _action("hutbot_cfg:render:escalation_kind"))
+    target = next(b["element"] for b in _redrawn(app)["blocks"]
+                  if fields.field_of(b.get("block_id", "")) == "escalation_target")
+    assert "initial_options" not in target
+    assert "Ack" not in [o["value"] for o in target["options"]]
+
+
+def test_redraw_reads_only_the_displayed_inputs_and_the_latest_dispatch():
+    # The old field action may still be in Slack state under the same block (old clients).
+    # A variable selection arrives in actions before it appears in the state snapshot.
+    text, picker = block_id("reply_message"), block_id("reply_message:pick")
+    view = {"blocks": [
+        {"type": "input", "block_id": text, "element": {"action_id": "text:r2"}},
+        {"type": "input", "block_id": picker, "element": {"action_id": "pick:r2"}},
+    ], "state": {"values": {
+        text: {"text:r1": _plain("obsolete"), "text:r2": _plain("QA draft")},
+        picker: {"pick:r2": _option(None)},
+        block_id("action_target"): {"obsolete": _plain("old target")},
+    }}}
+    event = {"action_id": "pick:r2", "block_id": picker, **_option("config")}
+    values = handlers._values(view, event)
+    assert handlers._with_variable_inserted(values, fields.read_section_values(values, "message")) == {
+        "reply_message": "QA draft {{config}}"}
+
+
+@pytest.mark.asyncio
+async def test_nested_row_save_refreshes_both_list_and_root_summary():
+    app = _app()
+    _seed()
+    form = {"previous_view_id": "VLIST", "root_view_id": "VHUB"}
+    await handlers._pop_to(app, AsyncMock(), form, handlers._list_view(CHANNEL, "default", "buttons"))
+    updates = [call.kwargs for call in app.client.views_update.await_args_list]
+    assert [update["view_id"] for update in updates] == ["VLIST", "VHUB"]
+    assert updates[-1]["view"]["title"]["text"] == "Rule"

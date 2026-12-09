@@ -154,7 +154,11 @@ def block_id(field: str) -> str:
 def field_of(block: str) -> str:
     """The field a block id belongs to, or `""` for a block outside the namespace."""
     prefix = f"{CONFIG_UI_BLOCK_PREFIX}:"
-    return block[len(prefix):] if block.startswith(prefix) else ""
+    if not block.startswith(prefix):
+        return ""
+    field = block[len(prefix):]
+    base, separator, revision = field.rpartition(":r")
+    return base if separator and revision.isdecimal() else field
 
 
 def variable_pick_field(block: str) -> str:
