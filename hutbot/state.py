@@ -110,6 +110,12 @@ _bridge_roster_ready: asyncio.Event = asyncio.Event()
 # Slack member ids per channel, cached briefly (see slackcache.get_channel_members).
 _channel_members_cache: dict[str, tuple[float, set]] = {}
 
+# What `conversations.info` said about a conversation, with the timestamp of the lookup. Every
+# rule list — the App Home tab, the web UI's channel list — needs one lookup per conversation
+# it shows, both for the name and to tell a real channel from a DM, so without this a single
+# render is one `conversations.info` call per entry.
+_channel_info_cache: dict[str, tuple[float, dict]] = {}
+
 # Parsed ICS calendars per feed URL, cached briefly (see calendarfeed.fetch_calendar).
 # The parsed calendar is cached rather than the raw text (parsing is the expensive part)
 # or the derived context (which would go stale at every event boundary).
@@ -138,6 +144,28 @@ _calendar_evaluation_slots: asyncio.Semaphore | None = None
 
 # Serializes web-UI config writes (mutate channel_config + save_configuration).
 _config_write_lock = asyncio.Lock()
+# One per channel: an App Home save reads the stored rule, overlays the form and writes the
+# whole rule back, and two of those overlapping in one channel would otherwise each write over
+# the other's change. Separate from `_config_write_lock`, which the write itself takes.
+_apphome_write_locks: dict[str, asyncio.Lock] = {}
+# Ids of App Home forms whose save is still running, so a second Save of one is refused.
+_apphome_saves_in_flight: set[str] = set()
+# Redraws of App Home forms, numbered as they arrive, and the newest number per view id, so two
+# quick changes to one form end on the later one (see `apphome.handlers._update`).
+_apphome_redraw_counter = 0
+_apphome_latest_redraw: dict[str, int] = {}
+# The OpsGenie schedule names the config UI offers, as (monotonic time, names), and the read
+# refreshing them if one is running. See `apphome.handlers._schedule_names`.
+_opsgenie_schedule_names: tuple[float, list[str]] | None = None
+_opsgenie_schedule_refresh: asyncio.Future | None = None
+
+# Which channel each user last looked at in the App Home tab, keyed by Slack user id. Slack
+# carries no state between one `views.publish` and the next, and the tab is republished from
+# scratch on every open and every change, so without this a user would be dropped back to
+# their first channel each time. In-process on purpose: it is a viewing position, not a
+# setting, and losing it on a restart costs one click. Its keys also record who this process
+# has ever published a tab for, which is how a mutation knows whose tab is worth refreshing.
+home_tab_channel: dict[str, str] = {}
 
 # The command currently being handled, already normalized to its `/hutbot …` form, so every
 # reply can say what it was answering. Per-task (a ContextVar, not a global) because several
@@ -147,7 +175,7 @@ current_command: ContextVar[str] = ContextVar('current_command', default='')
 
 def reset() -> None:
     """Reset all shared state to its initial values (used by the test suite)."""
-    global usergroup_teams, _scheduler_last_check, _calendar_evaluation_slots, bot_user_id, bot_user_name, bot_team_id, bot_enterprise_id, opsgenie_configured, builtin_calendars, bridge_calendars, configured_calendars, _logged_bridge_roster, _bridge_roster_ready, slash_command, bot_name, default_datetime_locale, version
+    global usergroup_teams, _apphome_redraw_counter, _opsgenie_schedule_names, _opsgenie_schedule_refresh, _scheduler_last_check, _calendar_evaluation_slots, bot_user_id, bot_user_name, bot_team_id, bot_enterprise_id, opsgenie_configured, builtin_calendars, bridge_calendars, configured_calendars, _logged_bridge_roster, _bridge_roster_ready, slash_command, bot_name, default_datetime_locale, version
     channel_config.clear()
     scheduled_messages.clear()
     _scheduled_replies_cache.clear()
@@ -162,6 +190,8 @@ def reset() -> None:
     unmapped_user_warnings.clear()
     usergroup_teams = {}
     _channel_members_cache.clear()
+    _channel_info_cache.clear()
+    home_tab_channel.clear()
     _calendar_cache.clear()
     _calendar_failures.clear()
     _calendar_evaluation_failures.clear()
@@ -175,6 +205,12 @@ def reset() -> None:
     bot_team_id = ""
     bot_enterprise_id = ""
     _command_actor_cache.clear()
+    _apphome_write_locks.clear()
+    _apphome_saves_in_flight.clear()
+    _apphome_latest_redraw.clear()
+    _apphome_redraw_counter = 0
+    _opsgenie_schedule_names = None
+    _opsgenie_schedule_refresh = None
     opsgenie_configured = False
     builtin_calendars = []
     bridge_calendars = []

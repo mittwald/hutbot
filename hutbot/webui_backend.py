@@ -67,11 +67,24 @@ except ImportError:  # pragma: no cover - dependency optional at runtime
 
 
 async def list_user_config_channels(app: AsyncApp, user: User) -> list[dict]:
-    """Channels that have a Hutbot config and that `user` belongs to, sorted by name."""
+    """Channels a rule can live in, that `user` belongs to, sorted by name.
+
+    `channel_config` holds an entry for every conversation the bot has seen a message in,
+    because that is what `slackcache.get_channel_by_id` creates — DMs and group DMs included,
+    and channels the bot has since been removed from. None of those can be configured, so
+    listing them offers a picker full of entries that either mean nothing or, with no name to
+    read, show as a bare `C…` id. A channel with no rules *is* listed: that is how the first
+    rule in a newly-invited channel gets created.
+    """
     channels = []
     for channel_id in list(state.channel_config.keys()):
-        if await slackcache.is_user_in_channel(app, channel_id, user.id):
-            channels.append({'id': channel_id, 'name': await slackcache.get_channel_name(app, channel_id)})
+        # Configurability first: it and the name come from one cached `conversations.info`,
+        # so a conversation that cannot be configured costs no membership lookup at all.
+        if not await slackcache.is_configurable_channel(app, channel_id):
+            continue
+        if not await slackcache.is_user_in_channel(app, channel_id, user.id):
+            continue
+        channels.append({'id': channel_id, 'name': await slackcache.get_channel_name(app, channel_id)})
     channels.sort(key=lambda c: c['name'].lower())
     return channels
 
@@ -354,6 +367,12 @@ async def validate_config_payload(payload: dict, app: AsyncApp, channel_id: str 
         errors['action_target'] = target_template_error
     elif action == ACTION_POST_CHANNEL and not targets.parse_channel_ref(action_target):
         errors['action_target'] = "Pick a channel from Slack's autocomplete, or enter its C… id."
+    elif (action == ACTION_GROUP_DM and "{{" not in action_target
+          and not targets.names_people(action_target) and len(action_target.split()) > 1):
+        # Several bare handles: each would be read as part of one user-group handle, and the
+        # rule would never send. A handle is a user group; people are named by mention.
+        errors['action_target'] = ("Name one user group (`@sre`), or the people themselves as "
+                                   "@mentions or email addresses.")
     elif action == ACTION_POST_CHANNEL and (refusal := await targets.post_channel_refusal(
             app, channel_id, action_target, actor_id, previous_target)):
         errors['action_target'] = refusal[0].upper() + refusal[1:] + "."
@@ -470,9 +489,22 @@ async def validate_config_payload(payload: dict, app: AsyncApp, channel_id: str 
     return cfg, {}
 
 
+# What a save built on a stale copy of a rule is refused with (see `ui_apply_config`).
+CONFIG_CHANGED_MEANWHILE = ("This rule was changed somewhere else while this was open, so it was "
+                            "not saved. Open it again to see the current settings.")
+
+
 async def ui_apply_config(app: AsyncApp, channel_id: str, config_name: str, payload: dict,
-                          actor_id: str | None = None) -> tuple[bool, dict]:
-    """Validate and persist a single config (rule) saved by `actor_id`. Returns (ok, errors)."""
+                          actor_id: str | None = None,
+                          expected: dict | None = None) -> tuple[bool, dict]:
+    """Validate and persist a single config (rule) saved by `actor_id`. Returns (ok, errors).
+
+    `expected` is the rule as stored when the caller read it (`ui_stored_config`), before
+    overlaying its change. When given, the write only happens if the rule is still exactly that
+    — so a save that read the rule, then waited on validation, cannot write over a change the
+    web UI or a slash command made in between. Compared unredacted: a feed URL swapped for
+    another on the same host is a change, too.
+    """
     config_name = (config_name or "").strip()
     if not CONFIG_NAME_PATTERN.fullmatch(config_name):
         return False, {'name': "Names may use letters, numbers, and - _ . : / only."}
@@ -485,6 +517,8 @@ async def ui_apply_config(app: AsyncApp, channel_id: str, config_name: str, payl
         if config_name not in configs:
             return False, {'name': "That rule no longer exists."}
         previous = configs[config_name]
+        if expected is not None and previous != expected:
+            return False, {'name': CONFIG_CHANGED_MEANWHILE}
         if (not previous.get('enabled', True)
                 and previous.get('disabled_reason') == DISABLED_REASON_REMOVED):
             # A draft loaded before the bot left still says enabled and has no
@@ -509,14 +543,45 @@ async def ui_apply_config(app: AsyncApp, channel_id: str, config_name: str, payl
     return True, {}
 
 
-async def ui_create_config(app: AsyncApp, channel_id: str, config_name: str) -> tuple[bool, str]:
-    config_name = (config_name or "").strip()
+def _new_config_name_error(config_name: str) -> str:
     if not CONFIG_NAME_PATTERN.fullmatch(config_name):
-        return False, "Names may use letters, numbers, and - _ . : / only."
+        return "Names may use letters, numbers, and - _ . : / only."
     if config_name.lower() in RESERVED_CONFIG_NAMES:
         # A rule named after a command word would swallow that command: with a rule called
         # `set`, `/hutbot set message …` addresses the rule instead of the default one.
-        return False, f"`{config_name}` cannot be a rule name; it starts a command."
+        return f"`{config_name}` cannot be a rule name; it starts a command."
+    return ""
+
+
+async def ui_create_config_from(app: AsyncApp, channel_id: str, config_name: str, payload: dict,
+                                actor_id: str | None = None) -> tuple[bool, dict]:
+    """Create a rule that starts out as `payload`, validated first. Returns (ok, errors).
+
+    One write, so the rule never exists with the defaults in between — a default rule is an
+    enabled message rule, and a message arriving in that moment would be answered by it.
+    """
+    config_name = (config_name or "").strip()
+    name_error = _new_config_name_error(config_name)
+    if name_error:
+        return False, {'name': name_error}
+    clean, errors = await validate_config_payload(payload, app, channel_id, None, actor_id=actor_id)
+    if errors:
+        return False, errors
+    async with state._config_write_lock:
+        configs = state.channel_config.setdefault(channel_id, {})
+        if config_name in configs:
+            return False, {'name': f"A rule named `{config_name}` already exists."}
+        configs[config_name] = clean
+        await persistence.save_configuration()
+    log(f"Config UI: created rule `{config_name}` in channel {channel_id}.")
+    return True, {}
+
+
+async def ui_create_config(app: AsyncApp, channel_id: str, config_name: str) -> tuple[bool, str]:
+    config_name = (config_name or "").strip()
+    name_error = _new_config_name_error(config_name)
+    if name_error:
+        return False, name_error
     async with state._config_write_lock:
         configs = state.channel_config.setdefault(channel_id, {})
         if config_name in configs:
@@ -558,11 +623,23 @@ def ui_snapshot_configs(channel_id: str) -> dict:
     would give away read access to that calendar. Saving the redacted value back keeps the
     stored URL (see `validate_config_payload`).
     """
-    snapshot = copy.deepcopy(state.channel_config.get(channel_id, {}))
-    for config in snapshot.values():
-        if isinstance(config, dict) and config.get('calendar_url'):
-            config['calendar_url'] = calendarfeed.describe_calendar_url(config['calendar_url'])
-    return snapshot
+    return {name: _redacted_config(config)
+            for name, config in state.channel_config.get(channel_id, {}).items()}
+
+
+def ui_stored_config(channel_id: str, config_name: str) -> dict | None:
+    """A deep copy of one rule exactly as stored, secrets included — for `ui_apply_config`'s
+    `expected`, never for display."""
+    config = state.channel_config.get(channel_id, {}).get(config_name)
+    return copy.deepcopy(config) if config is not None else None
+
+
+def _redacted_config(config):
+    """A deep copy of one rule with its calendar URL shortened (see `ui_snapshot_configs`)."""
+    config = copy.deepcopy(config)
+    if isinstance(config, dict) and config.get('calendar_url'):
+        config['calendar_url'] = calendarfeed.describe_calendar_url(config['calendar_url'])
+    return config
 
 
 def ui_meta() -> dict:
